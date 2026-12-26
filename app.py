@@ -136,7 +136,6 @@ class RoSearchBot(commands.Bot):
                         name,
                         category=category,
                         topic=topic,
-                        sync_permissions=True,
                     )
                 else:
                     changes = {}
