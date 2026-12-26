@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 
@@ -6,15 +7,32 @@ from discord import app_commands
 from discord.ext import commands
 
 import database as db
-from config import DISCOVERY_CATEGORY_NAME, DISCOVERY_GUILD_ID
+from config import MAIN_SERVER_GUILD_ID, TICKET_CATEGORY_NAME
 
 
 LOGGER = logging.getLogger(__name__)
 TICKET_TOPIC_PREFIX = "rosearch-ticket-owner:"
+TICKET_CATEGORY_LOCK = asyncio.Lock()
 ROBLOX_GAME_URL_RE = re.compile(
     r"https?://(?:www\.)?roblox\.com/games/\d+(?:/[^\s]*)?",
     re.I,
 )
+
+
+async def ensure_ticket_category(guild: discord.Guild) -> discord.CategoryChannel:
+    if guild.id != MAIN_SERVER_GUILD_ID:
+        raise ValueError("The Tickets category can only be created in the main server.")
+    async with TICKET_CATEGORY_LOCK:
+        category = discord.utils.find(
+            lambda item: item.name.casefold() == TICKET_CATEGORY_NAME.casefold(),
+            guild.categories,
+        )
+        if category:
+            return category
+        return await guild.create_category(
+            TICKET_CATEGORY_NAME,
+            reason="Create the category for private acquisition tickets",
+        )
 
 
 async def report_ticket_error(
@@ -139,9 +157,9 @@ class AcquisitionTicketModal(discord.ui.Modal):
                 "Acquisition tickets can only be opened in a server.",
                 ephemeral=True,
             )
-        if guild.id != DISCOVERY_GUILD_ID:
+        if guild.id != MAIN_SERVER_GUILD_ID:
             return await interaction.followup.send(
-                "Acquisition tickets can only be opened in the acquisitions server.",
+                "Acquisition tickets can only be opened in the main server.",
                 ephemeral=True,
             )
 
@@ -155,9 +173,7 @@ class AcquisitionTicketModal(discord.ui.Modal):
         game_link = match.group(0).rstrip(".,)")
         game_name = details.replace(match.group(0), "").strip(" \n\t—-:") or "Roblox Experience"
 
-        category = discord.utils.get(guild.categories, name=DISCOVERY_CATEGORY_NAME)
-        if not category:
-            category = await guild.create_category(DISCOVERY_CATEGORY_NAME)
+        category = await ensure_ticket_category(guild)
 
         active_topic_prefix = f"{TICKET_TOPIC_PREFIX}{interaction.user.id}"
         for existing in category.text_channels:
@@ -264,9 +280,9 @@ class TicketsCog(commands.Cog):
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.guild_only()
     async def ticketpanel(self, interaction: discord.Interaction):
-        if interaction.guild_id != DISCOVERY_GUILD_ID:
+        if interaction.guild_id != MAIN_SERVER_GUILD_ID:
             return await interaction.response.send_message(
-                "Post the ticket panel in the acquisitions server.",
+                "Post the ticket panel in the main server.",
                 ephemeral=True,
             )
         if not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):

@@ -15,6 +15,7 @@ import matplotlib.pyplot as plt
 import database as db
 import roblox_api as rbx
 from claims import PersistentClaimView
+from tickets import ensure_ticket_category
 from config import (
     DISCORD_TOKEN, NORMAL_CHANNEL_ID, TINY_CHANNEL_ID, PRIORITY_CHANNEL_ID,
     DISCOVERY_GUILD_ID, DISCOVERY_CATEGORY_NAME,
@@ -487,6 +488,15 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 @bot.event
 async def on_ready():
     print(f"RoSearch connected as {bot.user} ({bot.user.id})")
+    main_guild = bot.get_guild(MAIN_SERVER_GUILD_ID)
+    if main_guild is None:
+        LOGGER.error("Cannot ensure the Tickets category: main server %s is unavailable", MAIN_SERVER_GUILD_ID)
+    else:
+        try:
+            await ensure_ticket_category(main_guild)
+        except discord.HTTPException:
+            LOGGER.exception("Failed to ensure the Tickets category in main server %s", MAIN_SERVER_GUILD_ID)
+
     for guild_id in (TALENTHUB_GUILD_ID, MAIN_SERVER_GUILD_ID):
         if guild_id in bot._role_cleanup_complete:
             continue

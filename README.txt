@@ -29,6 +29,9 @@ GEMINI_API_KEY
 Optional: GEMINI_MODEL, DB_PATH, DISCOVERY_GUILD_ID, DISCOVERY_CATEGORY_NAME, SCAN_INTERVAL_MINUTES, CCU_TRACK_INTERVAL_MINUTES, MAX_POSTS_PER_SCAN
 The bot also uses the Talenthub guild ID `1556737624956211280`, main guild ID
 `1585857401406623777`, and dev guild ID `1586097007116943423`.
+Acquisition tickets are created under the `Tickets` category in the main
+server. The bot reuses an existing category (case-insensitive name match) and
+creates it only if none exists.
 
 Under `---Gamebot---`, the bot renames `guide`, `games`, `new-games`,
 `rising-games`, and `staff-reports` with emoji prefixes, and creates or renames
