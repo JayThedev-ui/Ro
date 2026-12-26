@@ -28,6 +28,14 @@ SEARCH_KEYWORDS = [
 ]
 LOGGER = logging.getLogger(__name__)
 
+CHANNEL_DISPLAY_NAMES = {
+    "guide": "📘・guide",
+    "games": "🎮・games",
+    "new-games": "🆕・new-games",
+    "rising-games": "📈・rising-games",
+    "staff-reports": "🛡️・staff-reports",
+}
+
 def lead_score(ccu: int, visits: int, ratio: float, favorites: int) -> tuple[int, int, int]:
     score = 45
     score += 25 if ccu >= 500 else 18 if ccu >= 150 else 12 if ccu >= 50 else 6
@@ -107,6 +115,11 @@ class RoSearchBot(commands.Bot):
             category = discord.utils.get(guild.categories, name=DISCOVERY_CATEGORY_NAME)
             if not category:
                 category = await guild.create_category(DISCOVERY_CATEGORY_NAME)
+
+            for channel in category.text_channels:
+                renamed = CHANNEL_DISPLAY_NAMES.get(channel.name)
+                if renamed and "ticket" not in channel.name.casefold():
+                    await channel.edit(name=renamed)
 
             definitions = {
                 "normal": (
