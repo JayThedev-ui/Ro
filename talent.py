@@ -1,7 +1,5 @@
 import logging
 import discord
-from discord import app_commands
-from discord.ext import commands
 
 import database as db
 from config import TALENT_APPLICATION_CHANNEL_ID
@@ -151,41 +149,5 @@ class TalentPanelView(discord.ui.View):
         await interaction.response.send_modal(TalentApplicationModal(select.values[0]))
 
 
-class TalentCog(commands.Cog):
-    def __init__(self, bot: commands.Bot):
-        self.bot = bot
-
-    @app_commands.command(name="talentpanel", description="Post the talent-hub application panel")
-    @app_commands.default_permissions(manage_guild=True)
-    async def talentpanel(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        embed = discord.Embed(
-            title="Ro Talent Hub",
-            description=(
-                "Apply for a role in the internal development team.\n\n"
-                "Choose a category below, then submit your Roblox username, portfolio, "
-                "experience, tools, and availability.\n\n"
-                "You do not need every listed skill. AI-assisted developers and Scripters "
-                "who use AI, MCP servers, Obsidian vaults, or similar workflows are welcome."
-            ),
-            color=discord.Color.gold(),
-        )
-        embed.add_field(
-            name="Open Roles",
-            value=(
-                "🤖 **ROBLOX AI Developers**\n"
-                "💻 **Scripters**\n"
-                "🔊 **SFX**\n"
-                "✨ **VFX**\n"
-                "🎨 **UI**\n"
-                "🎬 **Anims**"
-            ),
-            inline=False,
-        )
-        await interaction.channel.send(embed=embed, view=TalentPanelView())
-        await interaction.followup.send("Talent application panel posted.", ephemeral=True)
-
-
-async def setup(bot: commands.Bot):
+async def setup(bot):
     bot.add_view(TalentPanelView())
-    await bot.add_cog(TalentCog(bot))

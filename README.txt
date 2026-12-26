@@ -9,6 +9,7 @@ FILES
 - deals.py: /gcrequest, staff review buttons, /leaderboard
 - assistant.py: /scan and Gemini-powered mention assistant
 - talent.py: persistent talent-hub application panel
+- tickets.py: persistent ticket panel and private support tickets
 - requirements.txt: dependencies
 
 BOT-HOSTING STARTUP
@@ -33,6 +34,12 @@ the discovery channels to `🔹・normal-games`, `🎮・tiny-games`, and
 not modified. The bot must already be invited to that server with Manage
 Channels, View Channels, Send Messages, Embed Links, Attach Files, and thread
 permissions.
+
+Use `/ticketpanel` to post a support panel. Its button creates one private
+ticket per member under `---Gamebot---`; the opener or staff with Manage
+Channels can close it. The category's existing role permissions determine
+which staff can access tickets. Existing talent-application panels keep
+working, but `/talentpanel` is no longer available.
 
 IMPORTANT
 1. Enable Message Content Intent in the Discord Developer Portal for mention and DM proof handling.

@@ -94,7 +94,7 @@ class RoSearchBot(commands.Bot):
 
     async def setup_hook(self):
         await db.init_db()
-        for extension in ("claims", "deals", "assistant", "talent"):
+        for extension in ("claims", "deals", "assistant", "talent", "tickets"):
             await self.load_extension(extension)
         await self.tree.sync()
         self.auto_scanner.start()
