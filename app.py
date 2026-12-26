@@ -353,7 +353,11 @@ class RoSearchBot(commands.Bot):
                 f"{posted[key]} posted / {found[key]} eligible"
                 for key in ("tiny", "normal", "priority")
             )
-            return f"Scanned {', '.join(keywords)}. {counts}."
+            return (
+                f"Scanned {', '.join(keywords)}. "
+                f"Candidates: {len(candidate_ids)}, new: {len(fresh)}, "
+                f"details: {len(details)}. {counts}."
+            )
 
     @tasks.loop(minutes=2)
     async def auto_scanner(self):

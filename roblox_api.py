@@ -41,7 +41,7 @@ async def search_games_by_keyword(session: aiohttp.ClientSession, keyword: str, 
     # Fallback to Roblox search API.
     data = await _json(session, "https://games.roblox.com/v1/games/search", params={"keyword": keyword, "limit": min(limit, 50)})
     for item in data.get("data", []):
-        uid = item.get("universeId")
+        uid = item.get("universeId") or item.get("id")
         if uid:
             ids.add(int(uid))
     return list(ids)
