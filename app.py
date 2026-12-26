@@ -18,7 +18,9 @@ from claims import PersistentClaimView
 from config import (
     DISCORD_TOKEN, NORMAL_CHANNEL_ID, TINY_CHANNEL_ID, PRIORITY_CHANNEL_ID,
     DISCOVERY_GUILD_ID, DISCOVERY_CATEGORY_NAME,
-    SCAN_INTERVAL_MINUTES, CCU_TRACK_INTERVAL_MINUTES, MAX_POSTS_PER_SCAN
+    SCAN_INTERVAL_MINUTES, CCU_TRACK_INTERVAL_MINUTES, MAX_POSTS_PER_SCAN,
+    TALENTHUB_GUILD_ID, MAIN_SERVER_GUILD_ID, DEV_SERVER_GUILD_ID,
+    COMMUNITY_MEMBER_ROLE_NAME, TALENT_SKILL_ROLE_NAMES,
 )
 
 SEARCH_KEYWORDS = [
@@ -98,6 +100,7 @@ class RoSearchBot(commands.Bot):
         self.discovery_channels: dict[str, int] = {}
         self._discovery_setup_lock = asyncio.Lock()
         self._discovery_channels_ready = False
+        self._role_cleanup_complete: set[int] = set()
 
     async def setup_hook(self):
         await db.init_db()
@@ -382,6 +385,73 @@ class RoSearchBot(commands.Bot):
 
 bot = RoSearchBot()
 
+async def remove_talent_skill_roles(guild: discord.Guild) -> bool:
+    if guild.id == DEV_SERVER_GUILD_ID:
+        return True
+    if guild.id not in (TALENTHUB_GUILD_ID, MAIN_SERVER_GUILD_ID):
+        LOGGER.error("Refusing to remove talent roles from unconfigured guild %s", guild.id)
+        return False
+    failed = False
+    talent_role_names = {name.casefold() for name in TALENT_SKILL_ROLE_NAMES}
+    for role in list(guild.roles):
+        if role.name.casefold() not in talent_role_names:
+            continue
+        if not role.is_assignable():
+            LOGGER.error(
+                "Cannot remove talent role %r from guild %s: role is managed or above the bot",
+                role.name,
+                guild.id,
+            )
+            failed = True
+            continue
+        try:
+            await role.delete(reason="Talent skill roles are reserved for the dev server")
+        except discord.HTTPException:
+            LOGGER.exception(
+                "Failed to remove talent role %r from guild %s",
+                role.name,
+                guild.id,
+            )
+            failed = True
+        else:
+            LOGGER.info("Removed talent role %r from guild %s", role.name, guild.id)
+    return not failed
+
+async def assign_talenthub_member_role(member: discord.Member) -> None:
+    if member.guild.id != TALENTHUB_GUILD_ID:
+        return
+    role = discord.utils.get(member.guild.roles, name=COMMUNITY_MEMBER_ROLE_NAME)
+    if role is None:
+        LOGGER.error(
+            "Cannot assign %r to new Talenthub member %s: role does not exist in guild %s",
+            COMMUNITY_MEMBER_ROLE_NAME,
+            member.id,
+            member.guild.id,
+        )
+        return
+    if not role.is_assignable():
+        LOGGER.error(
+            "Cannot assign %r to new Talenthub member %s: role is managed or above the bot",
+            COMMUNITY_MEMBER_ROLE_NAME,
+            member.id,
+        )
+        return
+    try:
+        await member.add_roles(
+            role,
+            reason="Automatically assign the Community Member role to Talenthub joiners",
+        )
+    except discord.HTTPException:
+        LOGGER.exception(
+            "Failed to assign %r to new Talenthub member %s",
+            COMMUNITY_MEMBER_ROLE_NAME,
+            member.id,
+        )
+
+@bot.event
+async def on_member_join(member: discord.Member):
+    await assign_talenthub_member_role(member)
+
 @bot.tree.command(name="forcescan", description="Run a discovery scan immediately")
 async def forcescan(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
@@ -417,6 +487,17 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 @bot.event
 async def on_ready():
     print(f"RoSearch connected as {bot.user} ({bot.user.id})")
+    for guild_id in (TALENTHUB_GUILD_ID, MAIN_SERVER_GUILD_ID):
+        if guild_id in bot._role_cleanup_complete:
+            continue
+        if guild_id == DEV_SERVER_GUILD_ID:
+            continue
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            LOGGER.error("Cannot sync talent roles: guild %s is unavailable", guild_id)
+            continue
+        if await remove_talent_skill_roles(guild):
+            bot._role_cleanup_complete.add(guild_id)
 
 if __name__ == "__main__":
     if not DISCORD_TOKEN:

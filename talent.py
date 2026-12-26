@@ -2,18 +2,11 @@ import logging
 import discord
 
 import database as db
-from config import TALENT_APPLICATION_CHANNEL_ID
+from config import TALENT_APPLICATION_CHANNEL_ID, TALENT_SKILL_ROLE_NAMES
 
 LOGGER = logging.getLogger(__name__)
 
-TALENT_CATEGORIES = (
-    "ROBLOX AI Developers",
-    "Scripters",
-    "SFX",
-    "VFX",
-    "UI",
-    "Anims",
-)
+TALENT_CATEGORIES = TALENT_SKILL_ROLE_NAMES
 
 async def report_interaction_error(
     interaction: discord.Interaction,

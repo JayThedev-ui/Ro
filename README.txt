@@ -27,6 +27,8 @@ GC_REVIEW_CHANNEL_ID
 TALENT_APPLICATION_CHANNEL_ID
 GEMINI_API_KEY
 Optional: GEMINI_MODEL, DB_PATH, DISCOVERY_GUILD_ID, DISCOVERY_CATEGORY_NAME, SCAN_INTERVAL_MINUTES, CCU_TRACK_INTERVAL_MINUTES, MAX_POSTS_PER_SCAN
+The bot also uses the Talenthub guild ID `1556737624956211280`, main guild ID
+`1585857401406623777`, and dev guild ID `1586097007116943423`.
 
 Under `---Gamebot---`, the bot renames `guide`, `games`, `new-games`,
 `rising-games`, and `staff-reports` with emoji prefixes, and creates or renames
@@ -58,7 +60,13 @@ Acquisition decisions must progress through executive review, qualified
 opportunity, terms approval, group-chat approval, and a finalized acquisition
 before a reward can be approved or marked paid.
 `/scout` includes individual referral and acquisition activity. These commands
-do not create or change server roles.
+do not create or change server roles. On startup, the bot removes only the
+six talent skill roles listed by the talent application from the Talenthub and
+main servers; it leaves those roles unchanged in the dev server. On each new
+Talenthub join, it assigns the existing `Community Member` role. It does not
+create roles or alter other roles. Give the bot Manage Roles and place its top
+role above the skill roles in Talenthub/main and above `Community Member` in
+Talenthub.
 
 IMPORTANT
 1. Enable Message Content Intent in the Discord Developer Portal for mention and DM proof handling.
