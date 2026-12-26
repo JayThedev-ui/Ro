@@ -5,11 +5,16 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from config import DISCOVERY_CATEGORY_NAME
+import database as db
+from config import DISCOVERY_CATEGORY_NAME, DISCOVERY_GUILD_ID
 
 
 LOGGER = logging.getLogger(__name__)
 TICKET_TOPIC_PREFIX = "rosearch-ticket-owner:"
+ROBLOX_GAME_URL_RE = re.compile(
+    r"https?://(?:www\.)?roblox\.com/games/\d+(?:/[^\s]*)?",
+    re.I,
+)
 
 
 async def report_ticket_error(
@@ -55,56 +60,118 @@ class TicketCloseView(discord.ui.View):
                 ephemeral=True,
             )
 
-        owner_id = int(channel.topic.removeprefix(TICKET_TOPIC_PREFIX))
+        owner_id = int(channel.topic.removeprefix(TICKET_TOPIC_PREFIX).split(":", 1)[0])
         is_owner = interaction.user.id == owner_id
-        is_staff = interaction.user.guild_permissions.manage_channels
+        is_staff = channel.permissions_for(interaction.user).view_channel
         if not (is_owner or is_staff):
             return await interaction.response.send_message(
-                "Only the ticket opener or a staff member with Manage Channels can close this ticket.",
+                "Only the ticket opener or authorized ticket staff can close this ticket.",
                 ephemeral=True,
             )
 
         await interaction.response.defer(ephemeral=True)
-        await channel.delete(reason=f"Ticket closed by {interaction.user} ({interaction.user.id})")
-        await interaction.followup.send("Ticket closed.", ephemeral=True)
+        closed_overwrites = dict(channel.overwrites)
+        ticket_owner = channel.guild.get_member(owner_id)
+        if ticket_owner:
+            closed_overwrites[ticket_owner] = discord.PermissionOverwrite(
+                view_channel=False,
+                send_messages=False,
+            )
+        for item in self.children:
+            item.disabled = True
+        await interaction.message.edit(view=self)
+        await channel.edit(
+            name=f"closed-{channel.name}"[:100],
+            topic=f"rosearch-ticket-closed-owner:{owner_id}",
+            overwrites=closed_overwrites,
+            reason=f"Ticket closed by {interaction.user} ({interaction.user.id})",
+        )
+        await interaction.followup.send("Ticket closed and archived for staff records.", ephemeral=True)
 
 
-class TicketPanelView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
-        await report_ticket_error(interaction, error, "Ticket panel")
-
-    @discord.ui.button(
-        label="Open a Ticket",
-        style=discord.ButtonStyle.primary,
-        emoji="🎫",
-        custom_id="rosearch:ticket:open",
+class AcquisitionTicketModal(discord.ui.Modal):
+    game_details = discord.ui.TextInput(
+        label="Game name and Roblox game link",
+        placeholder="Game name — https://www.roblox.com/games/...",
+        required=True,
+        style=discord.TextStyle.paragraph,
+        max_length=300,
     )
-    async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+    owner_contact = discord.ui.TextInput(
+        label="Owner contact information",
+        placeholder="Owner's Discord username or other contact",
+        required=True,
+        max_length=300,
+    )
+    ccu_history = discord.ui.TextInput(
+        label="Current and historical CCU",
+        placeholder="Current CCU and recent trend / screenshots available",
+        required=True,
+        style=discord.TextStyle.paragraph,
+        max_length=700,
+    )
+    analytics = discord.ui.TextInput(
+        label="Analytics available",
+        placeholder="D1/7/30 retention, QPTR, session, revenue, acquisition sources",
+        required=True,
+        style=discord.TextStyle.paragraph,
+        max_length=1000,
+    )
+    owner_interest = discord.ui.TextInput(
+        label="Owner interest and other details",
+        placeholder="Has the owner confirmed interest in selling? Add context.",
+        required=True,
+        style=discord.TextStyle.paragraph,
+        max_length=700,
+    )
+
+    def __init__(self):
+        super().__init__(title="Submit an Acquisition Opportunity")
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        await report_ticket_error(interaction, error, "Acquisition ticket submission")
+
+    async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         guild = interaction.guild
         if not guild:
             return await interaction.followup.send(
-                "Tickets can only be opened in a server.",
+                "Acquisition tickets can only be opened in a server.",
                 ephemeral=True,
             )
+        if guild.id != DISCOVERY_GUILD_ID:
+            return await interaction.followup.send(
+                "Acquisition tickets can only be opened in the acquisitions server.",
+                ephemeral=True,
+            )
+
+        details = str(self.game_details).strip()
+        match = ROBLOX_GAME_URL_RE.search(details)
+        if not match:
+            return await interaction.followup.send(
+                "Include a valid Roblox game link in the first field.",
+                ephemeral=True,
+            )
+        game_link = match.group(0).rstrip(".,)")
+        game_name = details.replace(match.group(0), "").strip(" \n\t—-:") or "Roblox Experience"
 
         category = discord.utils.get(guild.categories, name=DISCOVERY_CATEGORY_NAME)
         if not category:
             category = await guild.create_category(DISCOVERY_CATEGORY_NAME)
 
+        active_topic_prefix = f"{TICKET_TOPIC_PREFIX}{interaction.user.id}"
         for existing in category.text_channels:
-            if existing.topic == f"{TICKET_TOPIC_PREFIX}{interaction.user.id}":
+            if existing.topic and (
+                existing.topic == active_topic_prefix
+                or existing.topic.startswith(f"{active_topic_prefix}:")
+            ):
                 return await interaction.followup.send(
-                    f"You already have an open ticket: {existing.mention}",
+                    f"You already have an open acquisition ticket: {existing.mention}",
                     ephemeral=True,
                 )
 
         safe_name = re.sub(r"[^a-z0-9-]+", "-", interaction.user.name.casefold()).strip("-")
-        safe_name = (safe_name or "member")[:70]
-        channel_name = f"ticket-{safe_name}-{interaction.user.id % 10000:04d}"
+        safe_name = (safe_name or "member")[:60]
         overwrites = dict(category.overwrites)
         overwrites[guild.default_role] = discord.PermissionOverwrite(view_channel=False)
         overwrites[interaction.user] = discord.PermissionOverwrite(
@@ -114,9 +181,8 @@ class TicketPanelView(discord.ui.View):
             attach_files=True,
             embed_links=True,
         )
-        bot_member = guild.me
-        if bot_member:
-            overwrites[bot_member] = discord.PermissionOverwrite(
+        if guild.me:
+            overwrites[guild.me] = discord.PermissionOverwrite(
                 view_channel=True,
                 send_messages=True,
                 read_message_history=True,
@@ -127,30 +193,82 @@ class TicketPanelView(discord.ui.View):
             )
 
         channel = await guild.create_text_channel(
-            name=channel_name,
+            name=f"acquisition-{safe_name}-{interaction.user.id}",
             category=category,
             overwrites=overwrites,
-            topic=f"{TICKET_TOPIC_PREFIX}{interaction.user.id}",
+            topic=f"{active_topic_prefix}:pending",
+        )
+        submission_id = await db.create_acquisition_submission({
+            "scout_id": interaction.user.id,
+            "guild_id": guild.id,
+            "channel_id": channel.id,
+            "game_name": game_name,
+            "game_link": game_link,
+            "owner_contact": str(self.owner_contact),
+            "ccu_history": str(self.ccu_history),
+            "analytics": str(self.analytics),
+            "owner_interest": str(self.owner_interest),
+        })
+        await channel.edit(topic=f"{active_topic_prefix}:case:{submission_id}")
+
+        embed = discord.Embed(
+            title=f"Acquisition Submission #{submission_id}: {game_name[:200]}",
+            description=(
+                f"**Submitted by:** {interaction.user.mention}\n"
+                f"**Game:** {game_link}\n"
+                f"**Owner contact:** {self.owner_contact}\n"
+                f"**Owner interest:** {self.owner_interest}\n\n"
+                f"**Current/historical CCU:**\n{self.ccu_history}\n\n"
+                f"**Analytics supplied/available:**\n{self.analytics}"
+            ),
+            color=discord.Color.blurple(),
         )
         await channel.send(
-            f"{interaction.user.mention} Welcome! Describe what you need help with. "
-            "Staff will respond here.",
+            content=(
+                f"{interaction.user.mention} Upload owner-provided analytics screenshots here "
+                "(Day 1/7/30 retention, QPTR, average session, revenue, CCU trends, and acquisition sources). "
+                "This is a preliminary submission for executive review, not an acquisition approval. "
+                "Do not promise prices or negotiate terms."
+            ),
+            embed=embed,
             view=TicketCloseView(),
         )
         await interaction.followup.send(
-            f"Your private ticket is ready: {channel.mention}",
+            f"Acquisition submission **#{submission_id}** is open for executive review: {channel.mention}",
             ephemeral=True,
         )
+
+
+class TicketPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
+        await report_ticket_error(interaction, error, "Ticket panel")
+
+    @discord.ui.button(
+        label="Submit Acquisition",
+        style=discord.ButtonStyle.primary,
+        emoji="🎫",
+        custom_id="rosearch:ticket:open",
+    )
+    async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(AcquisitionTicketModal())
 
 
 class TicketsCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="ticketpanel", description="Post the support ticket panel")
+    @app_commands.command(name="ticketpanel", description="Post the game acquisition intake panel")
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.guild_only()
     async def ticketpanel(self, interaction: discord.Interaction):
+        if interaction.guild_id != DISCOVERY_GUILD_ID:
+            return await interaction.response.send_message(
+                "Post the ticket panel in the acquisitions server.",
+                ephemeral=True,
+            )
         if not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
             return await interaction.response.send_message(
                 "Post the ticket panel in a server text channel.",
@@ -159,10 +277,11 @@ class TicketsCog(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
         embed = discord.Embed(
-            title="Support Tickets",
+            title="Submit a Game Acquisition Opportunity",
             description=(
-                "Need help? Open a private ticket with the button below. "
-                "Please create one ticket at a time and explain what you need."
+                "Found a Roblox experience that may fit GoBig Studios? Submit the game, owner "
+                "contact, CCU history, analytics availability, and seller interest below. "
+                "One open acquisition submission is allowed per scout."
             ),
             color=discord.Color.blurple(),
         )

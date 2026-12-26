@@ -142,10 +142,18 @@ class ClaimsCog(commands.Cog):
         await interaction.response.defer()
         target = user or interaction.user
         profile = await db.get_scout_profile(target.id)
+        referrals = await db.get_scout_referral_summary(target.id)
+        acquisition_summary = await db.get_scout_acquisition_summary(target.id)
         embed = discord.Embed(title=f"Scout Profile — {target.display_name}", color=discord.Color.blurple())
         embed.add_field(name="Scout Points", value=f"{profile['points']} SP")
         embed.add_field(name="Verified Claims", value=str(profile["verified_claims"]))
         embed.add_field(name="Approved Deals", value=str(profile["approved_gcs"]))
+        embed.add_field(name="Qualified Referrals", value=str(referrals["qualified"]))
+        embed.add_field(name="Proposed Referral Reward", value=f"{referrals['proposed_reward']:,} R$")
+        embed.add_field(name="Acquisition Tickets", value=str(acquisition_summary["submitted"]))
+        embed.add_field(name="Owner Responses", value=str(acquisition_summary["owner_responses"]))
+        embed.add_field(name="Qualified Opportunities", value=str(acquisition_summary["qualified"]))
+        embed.add_field(name="Acquired Games", value=str(acquisition_summary["acquired"]))
         await interaction.followup.send(embed=embed)
 
     @app_commands.command(name="setmain", description="Link this account to your main Discord account")

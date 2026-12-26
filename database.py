@@ -106,6 +106,55 @@ async def init_db():
             )
         """)
 
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS scout_invites (
+                invite_code TEXT PRIMARY KEY,
+                guild_id INTEGER NOT NULL,
+                scout_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS scout_referrals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                referrer_id INTEGER NOT NULL,
+                referred_id INTEGER NOT NULL UNIQUE,
+                invite_code TEXT NOT NULL,
+                evidence TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                submitted_at INTEGER NOT NULL,
+                reviewed_by INTEGER,
+                reviewed_at INTEGER,
+                review_note TEXT DEFAULT ''
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS acquisition_submissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scout_id INTEGER NOT NULL,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                game_name TEXT NOT NULL,
+                game_link TEXT NOT NULL,
+                owner_contact TEXT NOT NULL,
+                ccu_history TEXT NOT NULL,
+                analytics TEXT NOT NULL,
+                owner_interest TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'submitted',
+                created_at INTEGER NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS acquisition_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                submission_id INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                changed_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+        """)
+
         # Migrate existing databases that don't have this column yet.
         gc_columns = await _columns(db, "gc_requests")
         if "review_message_id" not in gc_columns:
@@ -134,6 +183,202 @@ async def existing_game_ids(universe_ids: list[int]) -> set[int]:
             ids,
         ) as cur:
             return {row[0] for row in await cur.fetchall()}
+
+async def save_scout_invite(invite_code: str, guild_id: int, scout_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            INSERT INTO scout_invites(invite_code, guild_id, scout_id, created_at)
+            VALUES (?, ?, ?, ?)
+        """, (invite_code, guild_id, scout_id, int(time.time())))
+        await db.commit()
+
+async def create_scout_referral(
+    referrer_id: int,
+    referred_id: int,
+    invite_code: str,
+    evidence: str,
+) -> int | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute(
+            "SELECT scout_id FROM scout_invites WHERE invite_code=?",
+            (invite_code,),
+        ) as cur:
+            invite = await cur.fetchone()
+        if not invite or invite[0] != referrer_id:
+            await db.rollback()
+            raise ValueError("That invite code was not created by your scout invite command.")
+        cur = await db.execute("""
+            INSERT INTO scout_referrals
+            (referrer_id, referred_id, invite_code, evidence, submitted_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(referred_id) DO NOTHING
+        """, (referrer_id, referred_id, invite_code, evidence, int(time.time())))
+        if not cur.rowcount:
+            await db.rollback()
+            return None
+        referral_id = cur.lastrowid
+        await db.commit()
+        return referral_id
+
+async def get_scout_referral(referral_id: int) -> dict | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM scout_referrals WHERE id=?",
+            (referral_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+async def get_pending_scout_referrals(limit: int = 20) -> list[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("""
+            SELECT * FROM scout_referrals
+            WHERE status='pending'
+            ORDER BY submitted_at ASC
+            LIMIT ?
+        """, (limit,)) as cur:
+            return [dict(row) for row in await cur.fetchall()]
+
+async def resolve_scout_referral(
+    referral_id: int,
+    status: str,
+    reviewer_id: int,
+    note: str,
+) -> bool:
+    if status not in {"qualified", "rejected"}:
+        raise ValueError("Referral status must be qualified or rejected.")
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            UPDATE scout_referrals
+            SET status=?, reviewed_by=?, reviewed_at=?, review_note=?
+            WHERE id=? AND status='pending'
+        """, (status, reviewer_id, int(time.time()), note, referral_id))
+        await db.commit()
+        return cur.rowcount > 0
+
+async def get_scout_referral_summary(scout_id: int) -> dict:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("""
+            SELECT
+            COALESCE(SUM(CASE WHEN status='qualified' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END), 0)
+            FROM scout_referrals WHERE referrer_id=?
+        """, (scout_id,)) as cur:
+            qualified, pending, rejected = await cur.fetchone()
+    qualified = qualified or 0
+    return {
+        "qualified": qualified,
+        "pending": pending or 0,
+        "rejected": rejected or 0,
+        "proposed_reward": min(qualified * 250, 1000),
+    }
+
+async def create_acquisition_submission(data: dict) -> int:
+    now = int(time.time())
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            INSERT INTO acquisition_submissions
+            (scout_id, guild_id, channel_id, game_name, game_link, owner_contact,
+             ccu_history, analytics, owner_interest, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            data["scout_id"], data["guild_id"], data["channel_id"], data["game_name"],
+            data["game_link"], data["owner_contact"], data["ccu_history"],
+            data["analytics"], data["owner_interest"], now
+        ))
+        submission_id = cur.lastrowid
+        await db.execute("""
+            INSERT INTO acquisition_events(submission_id, status, note, changed_by, created_at)
+            VALUES (?, 'submitted', '', ?, ?)
+        """, (submission_id, data["scout_id"], now))
+        await db.commit()
+        return submission_id
+
+async def update_acquisition_submission(
+    submission_id: int,
+    status: str,
+    note: str,
+    changed_by: int,
+) -> bool:
+    transitions = {
+        "submitted": {"owner_responded", "executive_review", "rejected"},
+        "owner_responded": {"executive_review", "rejected"},
+        "executive_review": {"qualified_opportunity", "rejected"},
+        "qualified_opportunity": {"terms_approved", "rejected"},
+        "terms_approved": {"group_chat_approved", "rejected"},
+        "group_chat_approved": {"acquired", "rejected"},
+        "acquired": {"reward_approved"},
+        "reward_approved": {"reward_paid"},
+    }
+    now = int(time.time())
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute(
+            "SELECT status FROM acquisition_submissions WHERE id=?",
+            (submission_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            if not row:
+                await db.rollback()
+                return False
+        current_status = row[0]
+        if status not in transitions.get(current_status, set()):
+            await db.rollback()
+            raise ValueError(
+                f"Cannot move an acquisition submission from {current_status} to {status}."
+            )
+        await db.execute(
+            "UPDATE acquisition_submissions SET status=? WHERE id=?",
+            (status, submission_id),
+        )
+        await db.execute("""
+            INSERT INTO acquisition_events(submission_id, status, note, changed_by, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (submission_id, status, note, changed_by, now))
+        await db.commit()
+        return True
+
+async def get_acquisition_summary() -> dict[str, int]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("""
+            SELECT status, COUNT(*) FROM acquisition_submissions GROUP BY status
+        """) as cur:
+            return dict(await cur.fetchall())
+
+async def get_scout_acquisition_summary(scout_id: int) -> dict[str, int]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("""
+            SELECT
+                COUNT(DISTINCT s.id),
+                COUNT(DISTINCT CASE WHEN e.status='owner_responded' THEN e.submission_id END),
+                COUNT(DISTINCT CASE WHEN e.status='qualified_opportunity' THEN e.submission_id END),
+                COUNT(DISTINCT CASE WHEN e.status='acquired' THEN e.submission_id END)
+            FROM acquisition_submissions s
+            LEFT JOIN acquisition_events e ON e.submission_id=s.id
+            WHERE s.scout_id=?
+        """, (scout_id,)) as cur:
+            submitted, responses, qualified, acquired = await cur.fetchone()
+    return {
+        "submitted": submitted or 0,
+        "owner_responses": responses or 0,
+        "qualified": qualified or 0,
+        "acquired": acquired or 0,
+    }
+
+async def get_active_acquisition_submissions(limit: int = 20) -> list[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("""
+            SELECT * FROM acquisition_submissions
+            WHERE status NOT IN ('rejected', 'reward_paid')
+            ORDER BY created_at ASC
+            LIMIT ?
+        """, (limit,)) as cur:
+            return [dict(row) for row in await cur.fetchall()]
 
 async def save_new_game(data: dict, sp_value: int = 10):
     now = int(time.time())

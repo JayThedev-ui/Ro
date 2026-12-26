@@ -46,9 +46,9 @@ def lead_score(ccu: int, visits: int, ratio: float, favorites: int) -> tuple[int
     return score, max(10, round(score * 0.45)), min(85, max(12, int((score - 40) * 0.8)))
 
 def channel_key_for_ccu(ccu: int) -> str:
-    if ccu >= 500:
+    if ccu >= 3000:
         return "priority"
-    if ccu < 100:
+    if ccu < 1000:
         return "tiny"
     return "normal"
 
@@ -101,7 +101,7 @@ class RoSearchBot(commands.Bot):
 
     async def setup_hook(self):
         await db.init_db()
-        for extension in ("claims", "deals", "assistant", "talent", "tickets"):
+        for extension in ("claims", "deals", "assistant", "talent", "tickets", "program"):
             await self.load_extension(extension)
         await self.tree.sync()
         self.auto_scanner.start()
@@ -131,19 +131,19 @@ class RoSearchBot(commands.Bot):
             definitions = {
                 "normal": (
                     "🔹・normal-games",
-                    "Game discovery leads with 100–499 concurrent players (CCU).",
+                    "High-priority acquisition prospects with 1,000–2,999 concurrent players.",
                     NORMAL_CHANNEL_ID,
                     ("rosearch-normal",),
                 ),
                 "tiny": (
                     "🎮・tiny-games",
-                    "Game discovery leads with fewer than 100 concurrent players (CCU).",
+                    "Consideration prospects with 250–999 concurrent players; exceptional analytics required.",
                     TINY_CHANNEL_ID,
                     ("rosearch-tiny",),
                 ),
                 "priority": (
                     "⭐・priority-games",
-                    "Priority game discovery leads with 500 or more concurrent players (CCU).",
+                    "Very high and major acquisition prospects with 3,000+ concurrent players.",
                     PRIORITY_CHANNEL_ID,
                     ("rosearch-priority",),
                 ),
@@ -213,6 +213,15 @@ class RoSearchBot(commands.Bot):
         icon = await rbx.fetch_game_icon(session, uid)
         creator = game.get("creator") or {}
         place_id = game.get("rootPlaceId")
+        acquisition_priority = (
+            "Major acquisition opportunity"
+            if ccu >= 5000 else
+            "Very high priority"
+            if ccu >= 3000 else
+            "High priority"
+            if ccu >= 1000 else
+            "Consider only if analytics are exceptional"
+        )
         game_url = f"https://www.roblox.com/games/{place_id}" if place_id else f"https://www.roblox.com/games?universeId={uid}"
         monitor_url = f"https://romonitorstats.com/experience/{place_id}/" if place_id else "https://romonitorstats.com/"
         embed = discord.Embed(
@@ -223,6 +232,7 @@ class RoSearchBot(commands.Bot):
                 f"**Score:** {score}/100 • **Verified Outreach Reward:** {reward} SP\n"
                 f"📅 **Created:** {str(game.get('created', 'Unknown'))[:10]}\n"
                 f"🎯 **Universe ID:** `{uid}`\n\n"
+                f"**Acquisition tier:** {acquisition_priority}\n"
                 f"🔮 **Surge Signal:** {surge}% heuristic score; not a guarantee of growth."
             ),
             color=discord.Color.green(),
@@ -231,9 +241,9 @@ class RoSearchBot(commands.Bot):
         embed.add_field(
             name="🎮 Game Signals",
             value=(
-                f"500+ CCU threshold: **{'Yes' if ccu >= 500 else 'No'}**\n"
+                f"Acquisition tier: **{acquisition_priority}**\n"
                 f"Under 250K visits: **{'Yes' if visits < 250_000 else 'No'}**\n"
-                f"Combined target fit: **{'Yes' if ccu >= 500 and visits < 250_000 else 'No'}**\n"
+                f"CCU: **{ccu:,}**\n"
                 f"Surge signal: **{surge}%** (heuristic, not a probability)"
             ),
             inline=True,
@@ -255,6 +265,15 @@ class RoSearchBot(commands.Bot):
                 f"**Roblox:** [Open Experience]({game_url})\n"
                 f"**Discord:** {invite}\n"
                 f"**RoMonitor:** [View Stats]({monitor_url})"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="📋 Analytics to Request",
+            value=(
+                "Day 1/7/30 retention, QPTR, average session duration, revenue and monetization, "
+                "recent CCU trends, player acquisition sources, and update potential. "
+                "Attach owner-provided screenshots in the acquisition ticket."
             ),
             inline=False,
         )
@@ -309,7 +328,7 @@ class RoSearchBot(commands.Bot):
                 ccu = int(game.get("playing") or 0)
                 visits = int(game.get("visits") or 0)
                 vote = votes.get(int(game["id"]), {"ratio": 0, "up": 0, "down": 0})
-                if ccu < 15 or visits < 5000 or vote["ratio"] < 55:
+                if ccu < 250 or visits < 5000 or vote["ratio"] < 55:
                     continue
 
                 channel_key = channel_key_for_ccu(ccu)

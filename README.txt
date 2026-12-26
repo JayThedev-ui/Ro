@@ -10,6 +10,7 @@ FILES
 - assistant.py: /scan and Gemini-powered mention assistant
 - talent.py: persistent talent-hub application panel
 - tickets.py: persistent ticket panel and private support tickets
+- program.py: tracked scout referrals, acquisition records, and program announcement
 - requirements.txt: dependencies
 
 BOT-HOSTING STARTUP
@@ -36,18 +37,36 @@ Channels, View Channels, Send Messages, Embed Links, Attach Files, and thread
 permissions.
 The scanner runs every two minutes, checks three rotating search terms per
 pass, and can post up to `MAX_POSTS_PER_SCAN` eligible games in each CCU
-channel per pass.
+channel per pass. It screens at 250+ CCU; 250–999 leads are preliminary only
+and require exceptional owner analytics before advancing.
 
-Use `/ticketpanel` to post a support panel. Its button creates one private
-ticket per member under `---Gamebot---`; the opener or staff with Manage
-Channels can close it. The category's existing role permissions determine
-which staff can access tickets. Existing talent-application panels keep
-working, but `/talentpanel` is no longer available.
+Use `/ticketpanel` to post the acquisition intake panel. Its modal records the
+game/link, owner contact, CCU history, analytics availability, and seller
+interest; scouts add screenshots in the private ticket. Closed tickets are
+archived for records. Category role permissions control staff access.
+`/talentpanel` is no longer available; existing talent application panels keep
+working.
+
+In the acquisitions server, scouts can use `/scout-invite` and
+`/referral-submit`. Referrals stay pending until an executive checks the
+invite, activity, and alt status in `/referral-queue`, then qualifies or rejects
+them with `/referral-review`. `/scout-referrals` shows proposed cumulative
+eligibility; this does not pay Robux. Use `/scout-program` to post the official
+announcement, `/acquisition-queue` and `/acquisition-update` to review and
+record milestones, and `/acquisition-dashboard` to view pipeline totals.
+Acquisition decisions must progress through executive review, qualified
+opportunity, terms approval, group-chat approval, and a finalized acquisition
+before a reward can be approved or marked paid.
+`/scout` includes individual referral and acquisition activity. These commands
+do not create or change server roles.
 
 IMPORTANT
 1. Enable Message Content Intent in the Discord Developer Portal for mention and DM proof handling.
 2. Give the bot View Channel, Send Messages, Embed Links, Attach Files, Create Public Threads, Send Messages in Threads, and Read Message History permissions.
 3. Enable Manage Server for staff who approve/deny GC requests.
+   The bot needs Create Invite in acquisitions channels for `/scout-invite`;
+   scouts need the same permission to use it. Staff need Manage Server for
+   referral/acquisition reviews, dashboards, and announcement posting.
 4. Do not commit DISCORD_TOKEN or GEMINI_API_KEY to GitHub.
 5. Roblox discovery endpoints can change or rate-limit. If Roblox changes its public search API, the discovery method in roblox_api.py may need adjustment.
 6. The 7-day chart range is illustrative, not a predictive model.

@@ -59,7 +59,12 @@ class DealsCog(commands.Cog):
             self.bot.add_view(GCReviewView(request["id"]), message_id=request["review_message_id"])
 
     @app_commands.command(name="gcrequest", description="Submit a group-chat deal for staff review")
-    @app_commands.describe(game_link="Roblox game link", owner_discord_id="Owner's Discord ID", asking_price="Asking price", notes="Extra deal details")
+    @app_commands.describe(
+        game_link="Roblox game link",
+        owner_discord_id="Owner's Discord ID",
+        asking_price="Owner-stated asking price, if provided; do not negotiate",
+        notes="Extra deal details",
+    )
     async def gcrequest(self, interaction: discord.Interaction, game_link: str, owner_discord_id: str, asking_price: str, notes: str = ""):
         if not game_link.startswith(("https://www.roblox.com/", "https://roblox.com/")):
             return await interaction.response.send_message("Please provide a valid Roblox game URL.", ephemeral=True)
@@ -76,8 +81,13 @@ class DealsCog(commands.Cog):
         embed.add_field(name="Submitted by", value=interaction.user.mention)
         embed.add_field(name="Game", value=game_link, inline=False)
         embed.add_field(name="Owner Discord ID", value=f"`{owner_discord_id}`")
-        embed.add_field(name="Asking Price", value=asking_price)
+        embed.add_field(name="Owner-stated Asking Price (not an offer)", value=asking_price)
         embed.add_field(name="Notes", value=notes or "None", inline=False)
+        embed.add_field(
+            name="Review boundary",
+            value="This submission is not an offer. Scouts must not promise amounts or negotiate terms.",
+            inline=False,
+        )
         message = await channel.send(embed=embed, view=GCReviewView(req_id))
         await db.set_gc_review_message(req_id, message.id)
         await interaction.followup.send(f"Your deal request #{req_id} was submitted for review.", ephemeral=True)
