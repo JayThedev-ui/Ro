@@ -75,7 +75,7 @@ async def init_db():
                 approved_gcs INTEGER NOT NULL DEFAULT 0
             )
         """)
-                await db.execute("""
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS gc_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 scout_id INTEGER NOT NULL,
@@ -87,6 +87,22 @@ async def init_db():
                 reviewed_by INTEGER,
                 created_at INTEGER NOT NULL,
                 review_message_id INTEGER
+            )
+        """)
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS talent_applications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                discord_id INTEGER NOT NULL,
+                discord_name TEXT NOT NULL,
+                roblox_username TEXT NOT NULL,
+                category TEXT NOT NULL,
+                portfolio TEXT NOT NULL,
+                experience TEXT NOT NULL DEFAULT '',
+                ai_tools TEXT NOT NULL DEFAULT '',
+                availability TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at INTEGER NOT NULL
             )
         """)
 
@@ -308,3 +324,18 @@ async def get_ccu_history(universe_id: int, limit: int = 48) -> list[tuple]:
         """, (universe_id, limit)) as cur:
             rows = await cur.fetchall()
             return list(reversed(rows))
+
+async def create_talent_application(data: dict) -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            INSERT INTO talent_applications
+            (discord_id, discord_name, roblox_username, category, portfolio,
+             experience, ai_tools, availability, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            data["discord_id"], data["discord_name"], data["roblox_username"],
+            data["category"], data["portfolio"], data["experience"],
+            data["ai_tools"], data["availability"], int(time.time())
+        ))
+        await db.commit()
+        return cur.lastrowid

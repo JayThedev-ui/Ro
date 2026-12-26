@@ -8,6 +8,7 @@ FILES
 - claims.py: claim buttons, DM proof, /scout, /setmain
 - deals.py: /gcrequest, staff review buttons, /leaderboard
 - assistant.py: /scan and Gemini-powered mention assistant
+- talent.py: persistent talent-hub application panel
 - requirements.txt: dependencies
 
 BOT-HOSTING STARTUP
@@ -21,6 +22,7 @@ NORMAL_CHANNEL_ID
 TINY_CHANNEL_ID
 PRIORITY_CHANNEL_ID
 GC_REVIEW_CHANNEL_ID
+TALENT_APPLICATION_CHANNEL_ID
 GEMINI_API_KEY
 Optional: GEMINI_MODEL, DB_PATH, SCAN_INTERVAL_MINUTES, CCU_TRACK_INTERVAL_MINUTES, MAX_POSTS_PER_SCAN
 
