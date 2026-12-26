@@ -1,8 +1,11 @@
+import logging
 import discord
 from discord import app_commands
 from discord.ext import commands
 import database as db
 from config import GC_REVIEW_CHANNEL_ID
+
+LOGGER = logging.getLogger(__name__)
 
 class GCReviewView(discord.ui.View):
     def __init__(self, request_id: int):
@@ -11,6 +14,17 @@ class GCReviewView(discord.ui.View):
         for child in self.children:
             if isinstance(child, discord.ui.Button):
                 child.custom_id = f"rosearch:gc:{request_id}:{'approve' if child.label == 'Approve GC (+100 SP)' else 'deny'}"
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
+        LOGGER.error(
+            "Deal review interaction failed",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        message = "That review action failed. Please try again or contact staff."
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if not interaction.user.guild_permissions.manage_guild:
@@ -27,12 +41,13 @@ class GCReviewView(discord.ui.View):
         await self._resolve(interaction, "denied")
 
     async def _resolve(self, interaction: discord.Interaction, status: str):
+        await interaction.response.defer(ephemeral=True)
         changed = await db.resolve_gc_request(self.request_id, status, interaction.user.id)
         if not changed:
-            return await interaction.response.send_message("This request has already been reviewed.", ephemeral=True)
+            return await interaction.followup.send("This request has already been reviewed.", ephemeral=True)
         for item in self.children:
             item.disabled = True
-        await interaction.response.edit_message(view=self)
+        await interaction.message.edit(view=self)
         await interaction.followup.send(f"Request #{self.request_id} {status}.", ephemeral=True)
 
 class DealsCog(commands.Cog):
@@ -55,6 +70,7 @@ class DealsCog(commands.Cog):
         channel = self.bot.get_channel(GC_REVIEW_CHANNEL_ID)
         if not channel:
             return await interaction.response.send_message("I cannot access the configured GC review channel.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
         req_id = await db.create_gc_request(interaction.user.id, game_link, owner_discord_id, asking_price, notes)
         embed = discord.Embed(title=f"Group Chat Deal Request #{req_id}", color=discord.Color.orange())
         embed.add_field(name="Submitted by", value=interaction.user.mention)
@@ -64,18 +80,19 @@ class DealsCog(commands.Cog):
         embed.add_field(name="Notes", value=notes or "None", inline=False)
         message = await channel.send(embed=embed, view=GCReviewView(req_id))
         await db.set_gc_review_message(req_id, message.id)
-        await interaction.response.send_message(f"Your deal request #{req_id} was submitted for review.", ephemeral=True)
+        await interaction.followup.send(f"Your deal request #{req_id} was submitted for review.", ephemeral=True)
 
     @app_commands.command(name="leaderboard", description="Show the top RoSearch scouts")
     async def leaderboard(self, interaction: discord.Interaction):
+        await interaction.response.defer()
         rows = await db.get_leaderboard(10)
         if not rows:
-            return await interaction.response.send_message("No scout points have been earned yet.")
+            return await interaction.followup.send("No scout points have been earned yet.")
         lines = []
         for index, row in enumerate(rows, 1):
             lines.append(f"**{index}.** <@{row['discord_id']}> — **{row['points']} SP**")
         embed = discord.Embed(title="🏆 RoSearch Scout Leaderboard", description="\n".join(lines), color=discord.Color.gold())
-        await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=embed)
 
 async def setup(bot: commands.Bot):
     cog = DealsCog(bot)

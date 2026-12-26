@@ -1,5 +1,6 @@
 import asyncio
 import io
+import logging
 import random
 from datetime import datetime, timedelta, timezone
 
@@ -25,6 +26,7 @@ SEARCH_KEYWORDS = [
     "horror", "survival", "fighting", "battlegrounds", "pet", "steal",
     "roleplay", "survival", "strategy"
 ]
+LOGGER = logging.getLogger(__name__)
 
 def lead_score(ccu: int, visits: int, ratio: float, favorites: int) -> tuple[int, int, int]:
     score = 45
@@ -108,29 +110,39 @@ class RoSearchBot(commands.Bot):
 
             definitions = {
                 "normal": (
-                    "rosearch-normal",
+                    "🔹・normal-games",
                     "Game discovery leads with 100–499 concurrent players (CCU).",
                     NORMAL_CHANNEL_ID,
+                    ("rosearch-normal",),
                 ),
                 "tiny": (
-                    "rosearch-tiny",
+                    "🎮・tiny-games",
                     "Game discovery leads with fewer than 100 concurrent players (CCU).",
                     TINY_CHANNEL_ID,
+                    ("rosearch-tiny",),
                 ),
                 "priority": (
-                    "rosearch-priority",
+                    "⭐・priority-games",
                     "Priority game discovery leads with 500 or more concurrent players (CCU).",
                     PRIORITY_CHANNEL_ID,
+                    ("rosearch-priority",),
                 ),
             }
 
             channel_names = {}
-            for key, (name, topic, configured_id) in definitions.items():
+            for key, (name, topic, configured_id, legacy_names) in definitions.items():
                 channel = guild.get_channel(configured_id) if configured_id else None
+                if channel and "ticket" in channel.name.casefold():
+                    channel = None
                 if not isinstance(channel, discord.TextChannel):
                     channel = discord.utils.get(category.text_channels, name=name)
                 if not channel:
                     channel = discord.utils.get(guild.text_channels, name=name)
+                if not channel:
+                    for legacy_name in legacy_names:
+                        channel = discord.utils.get(guild.text_channels, name=legacy_name)
+                        if channel:
+                            break
                 if not channel:
                     channel = await guild.create_text_channel(
                         name,
@@ -139,6 +151,8 @@ class RoSearchBot(commands.Bot):
                     )
                 else:
                     changes = {}
+                    if channel.name != name:
+                        changes["name"] = name
                     if channel.category_id != category.id:
                         changes.update(category=category, sync_permissions=True)
                     if channel.topic != topic:
@@ -314,6 +328,19 @@ async def graph(interaction: discord.Interaction, universe_id: int):
         return await interaction.followup.send("That Universe ID is not being tracked.")
     file = build_forecast_chart(history, universe_id, int(game.get("last_ccu") or 0))
     await interaction.followup.send(file=file)
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    LOGGER.error(
+        "Application command failed: %s",
+        error,
+        exc_info=(type(error), error, error.__traceback__),
+    )
+    message = "That command failed or is no longer available. Try again or contact staff."
+    if interaction.response.is_done():
+        await interaction.followup.send(message, ephemeral=True)
+    else:
+        await interaction.response.send_message(message, ephemeral=True)
 
 @bot.event
 async def on_ready():

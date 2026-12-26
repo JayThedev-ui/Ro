@@ -1,3 +1,4 @@
+import logging
 import re
 import discord
 from discord import app_commands
@@ -6,10 +7,22 @@ import database as db
 from config import PRIORITY_CHANNEL_ID
 
 OWNER_ID_PATTERN = re.compile(r"\b(\d{17,20})\b")
+LOGGER = logging.getLogger(__name__)
 
 class PersistentClaimView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
+        LOGGER.error(
+            "Claim panel interaction failed",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        message = "That action failed. Please try again or contact staff."
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
 
     @staticmethod
     def universe_id_from_message(message: discord.Message) -> int | None:
@@ -21,22 +34,23 @@ class PersistentClaimView(discord.ui.View):
 
     @discord.ui.button(label="Claim", style=discord.ButtonStyle.success, custom_id="rosearch:claim")
     async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
         uid = self.universe_id_from_message(interaction.message)
         if not uid:
-            return await interaction.response.send_message("I couldn't identify this game. Please contact staff.", ephemeral=True)
+            return await interaction.followup.send("I couldn't identify this game. Please contact staff.", ephemeral=True)
         game = await db.get_game(uid)
         if not game:
-            return await interaction.response.send_message("This game is no longer in the database.", ephemeral=True)
+            return await interaction.followup.send("This game is no longer in the database.", ephemeral=True)
         if game["status"] == "verified":
-            return await interaction.response.send_message("This lead has already been verified.", ephemeral=True)
+            return await interaction.followup.send("This lead has already been verified.", ephemeral=True)
         if game["status"] == "claimed" and (game.get("claim_expires_at") or 0) > __import__("time").time():
-            return await interaction.response.send_message(f"Already claimed by <@{game['claimed_by']}>.", ephemeral=True)
+            return await interaction.followup.send(f"Already claimed by <@{game['claimed_by']}>.", ephemeral=True)
         active = await db.get_active_claim_for_user(interaction.user.id)
         if active:
-            return await interaction.response.send_message(f"You already have an active claim for **{active['name']}**.", ephemeral=True)
+            return await interaction.followup.send(f"You already have an active claim for **{active['name']}**.", ephemeral=True)
         expiry = await db.claim_game(uid, interaction.user.id)
         if not expiry:
-            return await interaction.response.send_message("Someone else claimed this lead first. Refresh and try another.", ephemeral=True)
+            return await interaction.followup.send("Someone else claimed this lead first. Refresh and try another.", ephemeral=True)
         try:
             await interaction.user.send(
                 f"You claimed **{game['name']}**. You have 2 hours to reply here with the owner's numeric Discord ID (17–20 digits) and a screenshot image proving outreach."
@@ -44,7 +58,7 @@ class PersistentClaimView(discord.ui.View):
         except discord.Forbidden:
             # Keep the claim active; user can still submit proof by DM if they open DMs.
             pass
-        await interaction.response.send_message(f"Claimed **{game['name']}**. Check your DMs and submit proof within 2 hours.", ephemeral=True)
+        await interaction.followup.send(f"Claimed **{game['name']}**. Check your DMs and submit proof within 2 hours.", ephemeral=True)
         if game.get("thread_id"):
             thread = interaction.client.get_channel(game["thread_id"])
             if thread:
@@ -52,17 +66,20 @@ class PersistentClaimView(discord.ui.View):
 
     @discord.ui.button(label="Priority", style=discord.ButtonStyle.primary, custom_id="rosearch:priority")
     async def priority(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
         uid = self.universe_id_from_message(interaction.message)
         game = await db.get_game(uid) if uid else None
-        channel = interaction.client.get_channel(PRIORITY_CHANNEL_ID) if PRIORITY_CHANNEL_ID else None
+        discovery_channels = getattr(interaction.client, "discovery_channels", {})
+        priority_channel_id = discovery_channels.get("priority") or PRIORITY_CHANNEL_ID
+        channel = interaction.client.get_channel(priority_channel_id) if priority_channel_id else None
         if not game:
-            return await interaction.response.send_message("Game not found.", ephemeral=True)
+            return await interaction.followup.send("Game not found.", ephemeral=True)
         if not channel:
-            return await interaction.response.send_message("Priority channel is not configured or unavailable.", ephemeral=True)
+            return await interaction.followup.send("Priority channel is not configured or unavailable.", ephemeral=True)
         embed = interaction.message.embeds[0].copy()
         embed.color = discord.Color.blurple()
         await channel.send(content=f"🚨 Priority lead flagged by {interaction.user.mention}", embed=embed, view=PersistentClaimView())
-        await interaction.response.send_message("Priority lead posted.", ephemeral=True)
+        await interaction.followup.send("Priority lead posted.", ephemeral=True)
 
 class ClaimsCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -122,13 +139,14 @@ class ClaimsCog(commands.Cog):
 
     @app_commands.command(name="scout", description="View a scout's points and verified activity")
     async def scout(self, interaction: discord.Interaction, user: discord.Member | None = None):
+        await interaction.response.defer()
         target = user or interaction.user
         profile = await db.get_scout_profile(target.id)
         embed = discord.Embed(title=f"Scout Profile — {target.display_name}", color=discord.Color.blurple())
         embed.add_field(name="Scout Points", value=f"{profile['points']} SP")
         embed.add_field(name="Verified Claims", value=str(profile["verified_claims"]))
         embed.add_field(name="Approved Deals", value=str(profile["approved_gcs"]))
-        await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=embed)
 
     @app_commands.command(name="setmain", description="Link this account to your main Discord account")
     @app_commands.describe(main_account_id="Numeric Discord user ID of your main account")
@@ -137,8 +155,9 @@ class ClaimsCog(commands.Cog):
             return await interaction.response.send_message("Enter a valid 17–20 digit Discord user ID.", ephemeral=True)
         if int(main_account_id) == interaction.user.id:
             return await interaction.response.send_message("That is already your current account.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
         await db.set_main_account(interaction.user.id, int(main_account_id))
-        await interaction.response.send_message("Your scout points will be credited to the linked main account.", ephemeral=True)
+        await interaction.followup.send("Your scout points will be credited to the linked main account.", ephemeral=True)
 
 async def setup(bot: commands.Bot):
     bot.add_view(PersistentClaimView())

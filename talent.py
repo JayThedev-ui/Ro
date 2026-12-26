@@ -1,3 +1,4 @@
+import logging
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -5,6 +6,7 @@ from discord.ext import commands
 import database as db
 from config import TALENT_APPLICATION_CHANNEL_ID
 
+LOGGER = logging.getLogger(__name__)
 
 TALENT_CATEGORIES = (
     "ROBLOX AI Developers",
@@ -14,6 +16,22 @@ TALENT_CATEGORIES = (
     "UI",
     "Anims",
 )
+
+async def report_interaction_error(
+    interaction: discord.Interaction,
+    error: Exception,
+    context: str,
+):
+    LOGGER.error(
+        "%s failed",
+        context,
+        exc_info=(type(error), error, error.__traceback__),
+    )
+    message = "That action failed. Please try again or contact staff."
+    if interaction.response.is_done():
+        await interaction.followup.send(message, ephemeral=True)
+    else:
+        await interaction.response.send_message(message, ephemeral=True)
 
 
 class TalentApplicationModal(discord.ui.Modal):
@@ -55,7 +73,11 @@ class TalentApplicationModal(discord.ui.Modal):
         super().__init__(title=f"Apply: {category}"[:45])
         self.category = category
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        await report_interaction_error(interaction, error, "Talent application submission")
+
     async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
         data = {
             "discord_id": interaction.user.id,
             "discord_name": str(interaction.user),
@@ -88,13 +110,13 @@ class TalentApplicationModal(discord.ui.Modal):
             else None
         )
         if not isinstance(review_channel, (discord.TextChannel, discord.Thread)):
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "Application saved, but no valid talent review channel is configured.",
                 ephemeral=True,
             )
 
         await review_channel.send(embed=embed)
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"Application #{application_id} submitted for the **{self.category}** team.",
             ephemeral=True,
         )
@@ -103,6 +125,9 @@ class TalentApplicationModal(discord.ui.Modal):
 class TalentPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
+        await report_interaction_error(interaction, error, "Talent panel interaction")
 
     @discord.ui.select(
         placeholder="Choose a skill or role",
@@ -133,6 +158,7 @@ class TalentCog(commands.Cog):
     @app_commands.command(name="talentpanel", description="Post the talent-hub application panel")
     @app_commands.default_permissions(manage_guild=True)
     async def talentpanel(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
         embed = discord.Embed(
             title="Ro Talent Hub",
             description=(
@@ -157,7 +183,7 @@ class TalentCog(commands.Cog):
             inline=False,
         )
         await interaction.channel.send(embed=embed, view=TalentPanelView())
-        await interaction.response.send_message("Talent application panel posted.", ephemeral=True)
+        await interaction.followup.send("Talent application panel posted.", ephemeral=True)
 
 
 async def setup(bot: commands.Bot):

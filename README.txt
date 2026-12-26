@@ -26,11 +26,12 @@ TALENT_APPLICATION_CHANNEL_ID
 GEMINI_API_KEY
 Optional: GEMINI_MODEL, DB_PATH, DISCOVERY_GUILD_ID, DISCOVERY_CATEGORY_NAME, SCAN_INTERVAL_MINUTES, CCU_TRACK_INTERVAL_MINUTES, MAX_POSTS_PER_SCAN
 
-The bot creates `rosearch-normal`, `rosearch-tiny`, and `rosearch-priority`
-under the `---Gamebot---` category in `DISCOVERY_GUILD_ID` if they do not
-already exist. The category is created if needed. The bot must already be
-invited to that server with Manage Channels, View Channels, Send Messages,
-Embed Links, Attach Files, and thread permissions.
+The bot creates or renames the discovery channels to `🔹・normal-games`,
+`🎮・tiny-games`, and `⭐・priority-games` under the `---Gamebot---` category
+in `DISCOVERY_GUILD_ID`. The category is created if needed; the existing
+ticket channel is not modified. The bot must already be invited to that
+server with Manage Channels, View Channels, Send Messages, Embed Links,
+Attach Files, and thread permissions.
 
 IMPORTANT
 1. Enable Message Content Intent in the Discord Developer Portal for mention and DM proof handling.

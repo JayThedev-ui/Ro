@@ -30,7 +30,6 @@ class AssistantCog(commands.Cog):
         self.bot = bot
 
     async def inspect_game(self, interaction: discord.Interaction, game_id: int):
-        await interaction.response.defer(thinking=True)
         async with aiohttp.ClientSession() as session:
             games = await rbx.fetch_batch_game_details(session, [game_id])
             if not games:
@@ -59,6 +58,7 @@ class AssistantCog(commands.Cog):
         if not numeric:
             return await interaction.response.send_message("Send a Roblox game URL or numeric Place/Universe ID.", ephemeral=True)
         game_id = int(numeric)
+        await interaction.response.defer(thinking=True)
         # Resolve a Place ID to its Universe ID when needed.
         async with aiohttp.ClientSession() as session:
             details = await rbx.fetch_batch_game_details(session, [game_id])
@@ -68,7 +68,7 @@ class AssistantCog(commands.Cog):
                 place = data[0] if isinstance(data, list) and data else {}
                 game_id = int(place.get("universeId") or 0)
         if not game_id:
-            return await interaction.response.send_message("I couldn't resolve that Roblox ID.", ephemeral=True)
+            return await interaction.followup.send("I couldn't resolve that Roblox ID.", ephemeral=True)
         await self.inspect_game(interaction, game_id)
 
     @commands.Cog.listener()
