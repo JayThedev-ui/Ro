@@ -35,6 +35,31 @@ async def ensure_ticket_category(guild: discord.Guild) -> discord.CategoryChanne
         )
 
 
+async def archive_ticket_channel(
+    channel: discord.TextChannel,
+    owner_id: int,
+    reason: str,
+) -> None:
+    closed_overwrites = dict(channel.overwrites)
+    ticket_owner = channel.guild.get_member(owner_id)
+    if ticket_owner is None:
+        ticket_owner = next(
+            (target for target in closed_overwrites if getattr(target, "id", None) == owner_id),
+            None,
+        )
+    if ticket_owner:
+        closed_overwrites[ticket_owner] = discord.PermissionOverwrite(
+            view_channel=False,
+            send_messages=False,
+        )
+    await channel.edit(
+        name=f"closed-{channel.name}"[:100],
+        topic=f"rosearch-ticket-closed-owner:{owner_id}",
+        overwrites=closed_overwrites,
+        reason=reason,
+    )
+
+
 async def report_ticket_error(
     interaction: discord.Interaction,
     error: Exception,
@@ -88,21 +113,14 @@ class TicketCloseView(discord.ui.View):
             )
 
         await interaction.response.defer(ephemeral=True)
-        closed_overwrites = dict(channel.overwrites)
-        ticket_owner = channel.guild.get_member(owner_id)
-        if ticket_owner:
-            closed_overwrites[ticket_owner] = discord.PermissionOverwrite(
-                view_channel=False,
-                send_messages=False,
-            )
-        for item in self.children:
+        disabled_view = TicketCloseView()
+        for item in disabled_view.children:
             item.disabled = True
-        await interaction.message.edit(view=self)
-        await channel.edit(
-            name=f"closed-{channel.name}"[:100],
-            topic=f"rosearch-ticket-closed-owner:{owner_id}",
-            overwrites=closed_overwrites,
-            reason=f"Ticket closed by {interaction.user} ({interaction.user.id})",
+        await interaction.message.edit(view=disabled_view)
+        await archive_ticket_channel(
+            channel,
+            owner_id,
+            f"Ticket closed by {interaction.user} ({interaction.user.id})",
         )
         await interaction.followup.send("Ticket closed and archived for staff records.", ephemeral=True)
 

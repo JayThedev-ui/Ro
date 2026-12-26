@@ -5,7 +5,7 @@ FILES
 - config.py: environment variables
 - database.py: SQLite persistence and migrations
 - roblox_api.py: Roblox discovery and game data
-- claims.py: claim buttons, DM proof, /scout, /setmain
+- claims.py: claim tickets, outreach proof, /scout, /setmain
 - deals.py: /gcrequest, staff review buttons, /leaderboard
 - assistant.py: /scan and Gemini-powered mention assistant
 - talent.py: persistent talent-hub application panel
@@ -38,8 +38,7 @@ Under `---Gamebot---`, the bot renames `guide`, `games`, `new-games`,
 the discovery channels to `🔹・normal-games`, `🎮・tiny-games`, and
 `⭐・priority-games`. The category is created if needed; ticket channels are
 not modified. The bot must already be invited to that server with Manage
-Channels, View Channels, Send Messages, Embed Links, Attach Files, and thread
-permissions.
+Channels, View Channels, Send Messages, Embed Links, and Attach Files.
 The scanner runs every two minutes using RoMonitor's featured-experiences feed
 (`https://romonitorstats.com/api/v1/stats/featured-games/get/`). It resolves
 RoMonitor place IDs to Roblox universe IDs, then checks current details and
@@ -52,6 +51,10 @@ Use `/ticketpanel` to post the acquisition intake panel. Its modal records the
 game/link, owner contact, CCU history, analytics availability, and seller
 interest; scouts add screenshots in the private ticket. Closed tickets are
 archived for records. Category role permissions control staff access.
+Claiming a game from any discovery channel creates a private channel under
+`Tickets` with the outreach instructions. Scouts submit the owner's Discord ID
+and screenshot together in that ticket within two hours; new leads no longer
+create threads for claims.
 `/talentpanel` is no longer available; existing talent application panels keep
 working. New applications are posted to `TALENT_APPLICATION_CHANNEL_ID`, or
 the current server's `#application-review` channel if no channel ID is set.

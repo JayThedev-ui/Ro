@@ -1,10 +1,17 @@
 import logging
 import re
+import time
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 import database as db
-from config import PRIORITY_CHANNEL_ID
+from config import MAIN_SERVER_GUILD_ID, PRIORITY_CHANNEL_ID
+from tickets import (
+    TICKET_TOPIC_PREFIX,
+    TicketCloseView,
+    archive_ticket_channel,
+    ensure_ticket_category,
+)
 
 OWNER_ID_PATTERN = re.compile(r"\b(\d{17,20})\b")
 LOGGER = logging.getLogger(__name__)
@@ -29,7 +36,7 @@ class PersistentClaimView(discord.ui.View):
         if not message.embeds:
             return None
         text = message.embeds[0].description or ""
-        match = re.search(r"Universe ID:\s*\**(\d+)", text)
+        match = re.search(r"Universe ID:\s*\**\s*`?(\d+)`?", text)
         return int(match.group(1)) if match else None
 
     @discord.ui.button(label="Claim", style=discord.ButtonStyle.success, custom_id="rosearch:claim")
@@ -41,28 +48,127 @@ class PersistentClaimView(discord.ui.View):
         game = await db.get_game(uid)
         if not game:
             return await interaction.followup.send("This game is no longer in the database.", ephemeral=True)
+        if (
+            game["status"] == "claimed"
+            and (game.get("claim_expires_at") or 0) <= time.time()
+        ):
+            await db.reset_expired_claim(uid)
+            game = await db.get_game(uid)
         if game["status"] == "verified":
             return await interaction.followup.send("This lead has already been verified.", ephemeral=True)
-        if game["status"] == "claimed" and (game.get("claim_expires_at") or 0) > __import__("time").time():
+        if game["status"] == "claimed" and (game.get("claim_expires_at") or 0) > time.time():
+            if game.get("claimed_by") == interaction.user.id and game.get("claim_channel_id"):
+                return await interaction.followup.send(
+                    f"Your claim ticket is already open: <#{game['claim_channel_id']}>.",
+                    ephemeral=True,
+                )
             return await interaction.followup.send(f"Already claimed by <@{game['claimed_by']}>.", ephemeral=True)
         active = await db.get_active_claim_for_user(interaction.user.id)
         if active:
             return await interaction.followup.send(f"You already have an active claim for **{active['name']}**.", ephemeral=True)
+
+        guild = interaction.guild
+        if not guild or guild.id != MAIN_SERVER_GUILD_ID:
+            return await interaction.followup.send(
+                "Claim tickets can only be opened in the main server.",
+                ephemeral=True,
+            )
+        try:
+            category = await ensure_ticket_category(guild)
+        except discord.HTTPException:
+            LOGGER.exception("Could not ensure the Tickets category for a game claim")
+            return await interaction.followup.send(
+                "I couldn't access the Tickets category. Please contact staff.",
+                ephemeral=True,
+            )
+
         expiry = await db.claim_game(uid, interaction.user.id)
         if not expiry:
             return await interaction.followup.send("Someone else claimed this lead first. Refresh and try another.", ephemeral=True)
-        try:
-            await interaction.user.send(
-                f"You claimed **{game['name']}**. You have 2 hours to reply here with the owner's numeric Discord ID (17–20 digits) and a screenshot image proving outreach."
+
+        safe_name = re.sub(r"[^a-z0-9-]+", "-", game["name"].casefold()).strip("-")[:55] or "game"
+        overwrites = dict(category.overwrites)
+        overwrites[guild.default_role] = discord.PermissionOverwrite(view_channel=False)
+        overwrites[interaction.user] = discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            read_message_history=True,
+            attach_files=True,
+            embed_links=True,
+        )
+        if guild.me:
+            overwrites[guild.me] = discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                manage_channels=True,
+                manage_messages=True,
+                attach_files=True,
+                embed_links=True,
             )
-        except discord.Forbidden:
-            # Keep the claim active; user can still submit proof by DM if they open DMs.
-            pass
-        await interaction.followup.send(f"Claimed **{game['name']}**. Check your DMs and submit proof within 2 hours.", ephemeral=True)
-        if game.get("thread_id"):
-            thread = interaction.client.get_channel(game["thread_id"])
-            if thread:
-                await thread.send(f"🔒 <@{interaction.user.id}> claimed this lead until <t:{expiry}:R>.")
+
+        claim_channel = None
+        try:
+            claim_channel = await guild.create_text_channel(
+                name=f"claim-{safe_name}-{interaction.user.id}",
+                category=category,
+                overwrites=overwrites,
+                topic=f"{TICKET_TOPIC_PREFIX}{interaction.user.id}:claim:{uid}",
+                reason=f"Private scout claim ticket for game {uid}",
+            )
+            if not await db.set_claim_channel(uid, interaction.user.id, claim_channel.id):
+                raise RuntimeError("The claim ticket could not be linked to the active claim.")
+
+            embed = discord.Embed(
+                title=f"Scout Claim: {game['name']}",
+                description=(
+                    f"Claimed by {interaction.user.mention} until "
+                    f"<t:{expiry}:F> (<t:{expiry}:R>).\n"
+                    f"[Open Roblox experience](https://www.roblox.com/games/{game.get('place_id') or uid})"
+                ),
+                color=discord.Color.blurple(),
+            )
+            embed.add_field(
+                name="What to do",
+                value=(
+                    "Contact the game owner professionally and ask whether they are interested "
+                    "in discussing a potential acquisition. Do not make financial offers, promise "
+                    "amounts, or negotiate terms on GoBig Studios' behalf."
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="Submit outreach proof here",
+                value=(
+                    "Within 2 hours, send **the owner's numeric Discord ID (17–20 digits) and "
+                    "an image screenshot showing your outreach in the same message in this ticket**. "
+                    "Staff will verify it and record your scout points."
+                ),
+                inline=False,
+            )
+            await claim_channel.send(
+                content=f"{interaction.user.mention} — this is your private claim ticket.",
+                embed=embed,
+                view=TicketCloseView(),
+            )
+        except (discord.HTTPException, RuntimeError):
+            LOGGER.exception("Could not create ticket for claim of game %s", uid)
+            await db.release_claim(uid, interaction.user.id)
+            if claim_channel:
+                try:
+                    await claim_channel.delete(reason="Claim ticket setup failed; releasing the claim")
+                except discord.HTTPException:
+                    LOGGER.exception("Could not remove incomplete claim ticket %s", claim_channel.id)
+            return await interaction.followup.send(
+                "I couldn't create your claim ticket, so the claim was released. Please try again.",
+                ephemeral=True,
+            )
+
+        await interaction.followup.send(
+            f"Claimed **{game['name']}**. Your private ticket is {claim_channel.mention}; "
+            "submit the owner's Discord ID and outreach screenshot there within 2 hours.",
+            ephemeral=True,
+        )
 
     @discord.ui.button(label="Priority", style=discord.ButtonStyle.primary, custom_id="rosearch:priority")
     async def priority(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -100,9 +206,19 @@ class ClaimsCog(commands.Cog):
                     await msg.edit(view=PersistentClaimView())
                 except (discord.HTTPException, AttributeError):
                     pass
-            thread = self.bot.get_channel(game.get("thread_id") or 0)
-            if thread:
-                await thread.send(f"⏰ Claim expired. **{game['name']}** is available again.")
+            claim_channel = self.bot.get_channel(game.get("claim_channel_id") or 0)
+            if isinstance(claim_channel, discord.TextChannel):
+                try:
+                    await claim_channel.send(
+                        f"⏰ The claim for **{game['name']}** expired. The lead is available again."
+                    )
+                    await archive_ticket_channel(
+                        claim_channel,
+                        game["claimed_by"],
+                        f"Claim expired for game {game['universe_id']}",
+                    )
+                except discord.HTTPException:
+                    LOGGER.exception("Could not archive expired claim ticket %s", claim_channel.id)
 
     @expiry_loop.before_loop
     async def before_expiry_loop(self):
@@ -110,15 +226,24 @@ class ClaimsCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if message.author.bot or message.guild is not None:
+        if message.author.bot:
             return
-        active = await db.get_active_claim_for_user(message.author.id)
+        active = (
+            await db.get_active_claim_for_ticket(message.channel.id)
+            if message.guild
+            else await db.get_active_claim_for_user(message.author.id)
+        )
+        if active and active["claimed_by"] != message.author.id:
+            return
         if not active:
             return
         match = OWNER_ID_PATTERN.search(message.content)
         image_attached = any((a.content_type or "").startswith("image/") for a in message.attachments)
         if not match or not image_attached:
-            await message.reply("Please send both the owner's 17–20 digit Discord ID and a screenshot image in the same DM.")
+            location = "in this ticket" if message.guild else "in the same DM"
+            await message.reply(
+                f"Please send both the owner's 17–20 digit Discord ID and a screenshot image {location}."
+            )
             return
         ok = await db.verify_claim(active["universe_id"], message.author.id, active["sp_value"])
         if not ok:

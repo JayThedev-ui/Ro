@@ -288,21 +288,20 @@ class RoSearchBot(commands.Bot):
             embed.set_thumbnail(url=icon)
         chart = build_forecast_chart([], uid, ccu)
         embed.set_image(url="attachment://rosearch_forecast.png")
-        message = await channel.send(embed=embed, file=chart, view=PersistentClaimView())
-        thread_id = None
-        try:
-            thread = await message.create_thread(name=f"{game.get('name', 'Game')[:75]} • Outreach")
-            thread_id = thread.id
-            await thread.send("Use the Claim button to reserve this lead for two hours and submit outreach proof by DM.")
-        except discord.HTTPException:
-            pass
         await db.save_new_game({
             "universe_id": uid, "place_id": place_id, "name": game.get("name", "Unknown"),
             "creator_id": creator.get("id"), "creator_type": creator.get("type"),
             "creator_name": creator.get("name"), "discord_invite": invite,
             "playing": ccu, "visits": visits, "channel_id": channel.id,
-            "message_id": message.id, "thread_id": thread_id
+            "message_id": None, "thread_id": None
         }, sp_value=reward)
+        try:
+            message = await channel.send(embed=embed, file=chart, view=PersistentClaimView())
+        except discord.HTTPException:
+            await db.delete_unposted_game(uid)
+            raise
+        if not await db.set_game_post(uid, channel.id, message.id):
+            raise RuntimeError(f"Could not attach the discovery message to game {uid}")
 
     async def run_scan_pass(self, max_posts: int = MAX_POSTS_PER_SCAN):
         setup_error = await self.ensure_discovery_channels()

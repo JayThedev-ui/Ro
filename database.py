@@ -12,6 +12,7 @@ GAME_COLUMNS = {
     "status": "TEXT DEFAULT 'unclaimed'",
     "claimed_by": "INTEGER",
     "claim_expires_at": "INTEGER",
+    "claim_channel_id": "INTEGER",
     "sp_value": "INTEGER DEFAULT 10",
     "first_seen": "INTEGER",
     "last_ccu": "INTEGER DEFAULT 0",
@@ -39,6 +40,7 @@ async def init_db():
                 status TEXT DEFAULT 'unclaimed',
                 claimed_by INTEGER,
                 claim_expires_at INTEGER,
+                claim_channel_id INTEGER,
                 sp_value INTEGER DEFAULT 10,
                 first_seen INTEGER,
                 last_ccu INTEGER DEFAULT 0,
@@ -418,6 +420,30 @@ async def save_new_game(data: dict, sp_value: int = 10):
         """, (data["universe_id"], data.get("playing", 0), data.get("visits", 0), now))
         await db.commit()
 
+async def set_game_post(universe_id: int, channel_id: int, message_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            UPDATE games SET channel_id=?, message_id=?
+            WHERE universe_id=? AND status='unclaimed'
+        """, (channel_id, message_id, universe_id))
+        await db.commit()
+        return cur.rowcount > 0
+
+async def delete_unposted_game(universe_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute("""
+            DELETE FROM games
+            WHERE universe_id=? AND message_id IS NULL AND status='unclaimed'
+        """, (universe_id,))
+        if cur.rowcount:
+            await db.execute(
+                "DELETE FROM ccu_history WHERE universe_id=?",
+                (universe_id,),
+            )
+        await db.commit()
+        return cur.rowcount > 0
+
 async def get_game(universe_id: int) -> dict | None:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
@@ -430,11 +456,32 @@ async def claim_game(universe_id: int, scout_id: int, duration_seconds: int = 72
     expires = now + duration_seconds
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""
-            UPDATE games SET status='claimed', claimed_by=?, claim_expires_at=?
+            UPDATE games
+            SET status='claimed', claimed_by=?, claim_expires_at=?, claim_channel_id=NULL
             WHERE universe_id=? AND status='unclaimed'
         """, (scout_id, expires, universe_id))
         await db.commit()
         return expires if cur.rowcount else None
+
+async def set_claim_channel(universe_id: int, scout_id: int, channel_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            UPDATE games SET claim_channel_id=?
+            WHERE universe_id=? AND claimed_by=? AND status='claimed'
+        """, (channel_id, universe_id, scout_id))
+        await db.commit()
+        return cur.rowcount > 0
+
+async def release_claim(universe_id: int, scout_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            UPDATE games
+            SET status='unclaimed', claimed_by=NULL, claim_expires_at=NULL,
+                claim_channel_id=NULL
+            WHERE universe_id=? AND claimed_by=? AND status='claimed'
+        """, (universe_id, scout_id))
+        await db.commit()
+        return cur.rowcount > 0
 
 async def get_active_claim_for_user(scout_id: int) -> dict | None:
     now = int(time.time())
@@ -445,6 +492,18 @@ async def get_active_claim_for_user(scout_id: int) -> dict | None:
             WHERE status='claimed' AND claimed_by=? AND claim_expires_at>?
             ORDER BY claim_expires_at LIMIT 1
         """, (scout_id, now)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+async def get_active_claim_for_ticket(channel_id: int) -> dict | None:
+    now = int(time.time())
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("""
+            SELECT * FROM games
+            WHERE status='claimed' AND claim_channel_id=? AND claim_expires_at>?
+            LIMIT 1
+        """, (channel_id, now)) as cur:
             row = await cur.fetchone()
             return dict(row) if row else None
 
@@ -460,7 +519,9 @@ async def get_expired_claims() -> list[dict]:
 async def reset_expired_claim(universe_id: int):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
-            UPDATE games SET status='unclaimed', claimed_by=NULL, claim_expires_at=NULL
+            UPDATE games
+            SET status='unclaimed', claimed_by=NULL, claim_expires_at=NULL,
+                claim_channel_id=NULL
             WHERE universe_id=? AND status='claimed'
         """, (universe_id,))
         await db.commit()
