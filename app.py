@@ -1,3 +1,4 @@
+import asyncio
 import io
 import random
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,7 @@ import roblox_api as rbx
 from claims import PersistentClaimView
 from config import (
     DISCORD_TOKEN, NORMAL_CHANNEL_ID, TINY_CHANNEL_ID, PRIORITY_CHANNEL_ID,
+    DISCOVERY_GUILD_ID, DISCOVERY_CATEGORY_NAME,
     SCAN_INTERVAL_MINUTES, CCU_TRACK_INTERVAL_MINUTES, MAX_POSTS_PER_SCAN
 )
 
@@ -76,6 +78,9 @@ class RoSearchBot(commands.Bot):
         intents.message_content = True
         intents.members = True
         super().__init__(command_prefix="!", intents=intents)
+        self.discovery_channels: dict[str, int] = {}
+        self._discovery_setup_lock = asyncio.Lock()
+        self._discovery_channels_ready = False
 
     async def setup_hook(self):
         await db.init_db()
@@ -85,7 +90,85 @@ class RoSearchBot(commands.Bot):
         self.auto_scanner.start()
         self.ccu_tracker.start()
 
+    async def ensure_discovery_channels(self) -> str | None:
+        if self._discovery_channels_ready:
+            return None
+
+        async with self._discovery_setup_lock:
+            if self._discovery_channels_ready:
+                return None
+
+            guild = self.get_guild(DISCOVERY_GUILD_ID)
+            if not guild:
+                return f"Discovery server {DISCOVERY_GUILD_ID} is unavailable; invite the bot to that server."
+
+            category = discord.utils.get(guild.categories, name=DISCOVERY_CATEGORY_NAME)
+            if not category:
+                category = await guild.create_category(DISCOVERY_CATEGORY_NAME)
+
+            definitions = {
+                "normal": (
+                    "rosearch-normal",
+                    "Game discovery leads with 100–499 concurrent players (CCU).",
+                    NORMAL_CHANNEL_ID,
+                ),
+                "tiny": (
+                    "rosearch-tiny",
+                    "Game discovery leads with fewer than 100 concurrent players (CCU).",
+                    TINY_CHANNEL_ID,
+                ),
+                "priority": (
+                    "rosearch-priority",
+                    "Priority game discovery leads with 500 or more concurrent players (CCU).",
+                    PRIORITY_CHANNEL_ID,
+                ),
+            }
+
+            channel_names = {}
+            for key, (name, topic, configured_id) in definitions.items():
+                channel = guild.get_channel(configured_id) if configured_id else None
+                if not isinstance(channel, discord.TextChannel):
+                    channel = discord.utils.get(category.text_channels, name=name)
+                if not channel:
+                    channel = discord.utils.get(guild.text_channels, name=name)
+                if not channel:
+                    channel = await guild.create_text_channel(
+                        name,
+                        category=category,
+                        topic=topic,
+                        sync_permissions=True,
+                    )
+                else:
+                    changes = {}
+                    if channel.category_id != category.id:
+                        changes.update(category=category, sync_permissions=True)
+                    if channel.topic != topic:
+                        changes["topic"] = topic
+                    if changes:
+                        await channel.edit(**changes)
+                self.discovery_channels[key] = channel.id
+                channel_names[key] = channel.name
+
+            self._discovery_channels_ready = True
+            print(
+                "[Channels] Discovery channels ready: "
+                + ", ".join(
+                    f"{key}=#{name}" for key, name in channel_names.items()
+                )
+            )
+            return None
+
     def pick_channel(self, ccu: int):
+        if ccu >= 500:
+            channel_id = self.discovery_channels.get("priority") or PRIORITY_CHANNEL_ID
+        elif ccu < 100:
+            channel_id = self.discovery_channels.get("tiny") or TINY_CHANNEL_ID
+        else:
+            channel_id = self.discovery_channels.get("normal") or NORMAL_CHANNEL_ID
+        channel = self.get_channel(channel_id) if channel_id else None
+        if isinstance(channel, (discord.TextChannel, discord.Thread)):
+            return channel
+
         channel_id = (
             PRIORITY_CHANNEL_ID if ccu >= 500 and PRIORITY_CHANNEL_ID else
             TINY_CHANNEL_ID if ccu < 100 and TINY_CHANNEL_ID else
@@ -148,8 +231,9 @@ class RoSearchBot(commands.Bot):
         }, sp_value=reward)
 
     async def run_scan_pass(self, max_posts: int = MAX_POSTS_PER_SCAN):
-        if not (NORMAL_CHANNEL_ID or TINY_CHANNEL_ID or PRIORITY_CHANNEL_ID):
-            return "No discovery channels configured. Set NORMAL_CHANNEL_ID, TINY_CHANNEL_ID or PRIORITY_CHANNEL_ID."
+        setup_error = await self.ensure_discovery_channels()
+        if setup_error:
+            return setup_error
         keyword = random.choice(SEARCH_KEYWORDS)
         timeout = aiohttp.ClientTimeout(total=30)
         async with aiohttp.ClientSession(timeout=timeout) as session:
