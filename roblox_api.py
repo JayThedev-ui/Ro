@@ -1,7 +1,8 @@
+import asyncio
 import re
 import aiohttp
 
-ROBLOX_SEARCH = "https://catalog.roblox.com/v1/search/items/details"
+ROMONITOR_FEATURED_GAMES = "https://romonitorstats.com/api/v1/stats/featured-games/get/"
 GAME_DETAILS = "https://games.roblox.com/v1/games"
 VOTES_URL = "https://games.roblox.com/v1/games/votes"
 ICON_URL = "https://thumbnails.roblox.com/v1/games/icons"
@@ -10,11 +11,10 @@ DISCORD_INVITE_RE = re.compile(
     re.I,
 )
 
+
 def _headers():
     return {"User-Agent": "Mozilla/5.0 RoSearchBot/1.0", "Accept": "application/json"}
 
-def _rbx_url(host: str, path: str) -> str:
-    return f"https://{host}.roblox.com{path}"
 
 async def _json(session: aiohttp.ClientSession, url: str, **kwargs):
     try:
@@ -25,26 +25,61 @@ async def _json(session: aiohttp.ClientSession, url: str, **kwargs):
     except (aiohttp.ClientError, TimeoutError, ValueError):
         return {}
 
-async def search_games_by_keyword(session: aiohttp.ClientSession, keyword: str, limit: int = 50) -> list[int]:
-    # Roblox public catalog search returns game asset IDs; resolve those to universe IDs below.
-    url = "https://games.roblox.com/v1/games/list"
-    params = {"model.keyword": keyword, "model.maxRows": min(limit, 50), "model.startRows": 0}
-    data = await _json(session, url, params=params)
-    ids = set()
-    for item in data.get("games", data.get("data", [])):
-        uid = item.get("universeId") or item.get("id")
-        if uid:
-            ids.add(int(uid))
-    if ids:
-        return list(ids)
 
-    # Fallback to Roblox search API.
-    data = await _json(session, "https://games.roblox.com/v1/games/search", params={"keyword": keyword, "limit": min(limit, 50)})
-    for item in data.get("data", []):
-        uid = item.get("universeId") or item.get("id")
-        if uid:
-            ids.add(int(uid))
-    return list(ids)
+async def fetch_romonitor_featured_games(
+    session: aiohttp.ClientSession,
+    limit: int = 50,
+) -> list[dict]:
+    async with session.get(
+        ROMONITOR_FEATURED_GAMES,
+        headers=_headers(),
+        timeout=aiohttp.ClientTimeout(total=20),
+    ) as response:
+        if response.status != 200:
+            raise RuntimeError(
+                f"RoMonitor featured-games API returned HTTP {response.status}"
+            )
+        try:
+            games = await response.json(content_type=None)
+        except (aiohttp.ClientError, ValueError) as exc:
+            raise RuntimeError("RoMonitor featured-games API returned invalid JSON") from exc
+
+    if not isinstance(games, list):
+        raise RuntimeError("RoMonitor featured-games API returned an unexpected response")
+    return [
+        game for game in games[:limit]
+        if (
+            isinstance(game, dict)
+            and str(game.get("placeId", "")).isdigit()
+            and int(game["placeId"]) > 0
+        )
+    ]
+
+async def resolve_place_ids_to_universes(
+    session: aiohttp.ClientSession,
+    place_ids: list[int],
+) -> dict[int, int]:
+    semaphore = asyncio.Semaphore(8)
+
+    async def resolve(place_id: int) -> tuple[int, int] | None:
+        async with semaphore:
+            data = await _json(
+                session,
+                f"https://apis.roblox.com/universes/v1/places/{place_id}/universe",
+            )
+        universe_id = data.get("universeId")
+        return (place_id, int(universe_id)) if universe_id else None
+
+    resolved = await asyncio.gather(
+        *(resolve(int(place_id)) for place_id in dict.fromkeys(place_ids))
+    )
+    return {
+        place_id: universe_id
+        for item in resolved
+        if item is not None
+        for place_id, universe_id in (item,)
+    }
+
 
 async def fetch_batch_game_details(session: aiohttp.ClientSession, universe_ids: list[int]) -> list[dict]:
     results = []

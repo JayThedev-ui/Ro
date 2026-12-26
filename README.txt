@@ -40,10 +40,13 @@ the discovery channels to `🔹・normal-games`, `🎮・tiny-games`, and
 not modified. The bot must already be invited to that server with Manage
 Channels, View Channels, Send Messages, Embed Links, Attach Files, and thread
 permissions.
-The scanner runs every two minutes, checks three rotating search terms per
-pass, and can post up to `MAX_POSTS_PER_SCAN` eligible games in each CCU
-channel per pass. It screens at 250+ CCU; 250–999 leads are preliminary only
-and require exceptional owner analytics before advancing.
+The scanner runs every two minutes using RoMonitor's featured-experiences feed
+(`https://romonitorstats.com/api/v1/stats/featured-games/get/`). It resolves
+RoMonitor place IDs to Roblox universe IDs, then checks current details and
+votes before routing eligible games. It can post up to `MAX_POSTS_PER_SCAN`
+eligible games in each CCU channel per pass. It screens at 250+ CCU; 250–999
+leads are preliminary only and require exceptional owner analytics before
+advancing. Scan logs include RoMonitor entry and place-resolution counts.
 
 Use `/ticketpanel` to post the acquisition intake panel. Its modal records the
 game/link, owner contact, CCU history, analytics availability, and seller

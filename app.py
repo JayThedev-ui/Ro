@@ -1,7 +1,6 @@
 import asyncio
 import io
 import logging
-import random
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
@@ -24,11 +23,6 @@ from config import (
     COMMUNITY_MEMBER_ROLE_NAME, TALENT_SKILL_ROLE_NAMES,
 )
 
-SEARCH_KEYWORDS = [
-    "simulator", "tycoon", "obby", "rng", "anime", "tower defense",
-    "horror", "survival", "fighting", "battlegrounds", "pet", "steal",
-    "roleplay", "survival", "strategy"
-]
 LOGGER = logging.getLogger(__name__)
 
 CHANNEL_DISPLAY_NAMES = {
@@ -314,24 +308,48 @@ class RoSearchBot(commands.Bot):
         setup_error = await self.ensure_discovery_channels()
         if setup_error:
             return setup_error
-        keywords = random.sample(SEARCH_KEYWORDS, k=min(3, len(SEARCH_KEYWORDS)))
         timeout = aiohttp.ClientTimeout(total=30)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             posted = {"tiny": 0, "normal": 0, "priority": 0}
             found = {"tiny": 0, "normal": 0, "priority": 0}
-            candidate_ids = set()
-            for keyword in keywords:
-                candidate_ids.update(await rbx.search_games_by_keyword(session, keyword, 50))
+            romonitor_games = await rbx.fetch_romonitor_featured_games(session)
+            place_to_universe = await rbx.resolve_place_ids_to_universes(
+                session,
+                [int(game["placeId"]) for game in romonitor_games],
+            )
+            universe_to_place = {
+                universe_id: place_id
+                for place_id, universe_id in place_to_universe.items()
+            }
+            universe_to_monitor_game = {
+                place_to_universe[int(game["placeId"])]: game
+                for game in romonitor_games
+                if int(game["placeId"]) in place_to_universe
+            }
+            candidate_ids = set(universe_to_place)
 
             existing_ids = await db.existing_game_ids(list(candidate_ids))
             fresh = list(candidate_ids - existing_ids)
-            random.shuffle(fresh)
             details = await rbx.fetch_batch_game_details(session, fresh)
             votes = await rbx.fetch_batch_votes(session, [game["id"] for game in details])
             for game in details:
+                universe_id = int(game["id"])
+                monitor_game = universe_to_monitor_game.get(universe_id, {})
+                game["rootPlaceId"] = (
+                    game.get("rootPlaceId")
+                    or universe_to_place.get(universe_id)
+                )
+                game["name"] = game.get("name") or monitor_game.get("name")
+                game["playing"] = game.get("playing") or monitor_game.get("playing")
                 ccu = int(game.get("playing") or 0)
                 visits = int(game.get("visits") or 0)
-                vote = votes.get(int(game["id"]), {"ratio": 0, "up": 0, "down": 0})
+                vote = votes.get(universe_id)
+                if vote is None:
+                    try:
+                        rating = float(monitor_game.get("rating") or 0)
+                    except (TypeError, ValueError):
+                        rating = 0
+                    vote = {"ratio": rating, "up": 0, "down": 0}
                 if ccu < 250 or visits < 5000 or vote["ratio"] < 55:
                     continue
 
@@ -354,7 +372,8 @@ class RoSearchBot(commands.Bot):
                 for key in ("tiny", "normal", "priority")
             )
             return (
-                f"Scanned {', '.join(keywords)}. "
+                f"Scanned RoMonitor featured games: {len(romonitor_games)} entries, "
+                f"{len(place_to_universe)} places resolved. "
                 f"Candidates: {len(candidate_ids)}, new: {len(fresh)}, "
                 f"details: {len(details)}. {counts}."
             )
