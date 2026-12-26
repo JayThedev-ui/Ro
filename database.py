@@ -123,6 +123,18 @@ async def game_exists(universe_id: int) -> bool:
         async with db.execute("SELECT 1 FROM games WHERE universe_id=?", (universe_id,)) as cur:
             return await cur.fetchone() is not None
 
+async def existing_game_ids(universe_ids: list[int]) -> set[int]:
+    ids = list(dict.fromkeys(int(universe_id) for universe_id in universe_ids if universe_id))
+    if not ids:
+        return set()
+    placeholders = ",".join("?" for _ in ids)
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            f"SELECT universe_id FROM games WHERE universe_id IN ({placeholders})",
+            ids,
+        ) as cur:
+            return {row[0] for row in await cur.fetchall()}
+
 async def save_new_game(data: dict, sp_value: int = 10):
     now = int(time.time())
     async with aiosqlite.connect(DB_PATH) as db:

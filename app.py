@@ -45,6 +45,13 @@ def lead_score(ccu: int, visits: int, ratio: float, favorites: int) -> tuple[int
     score = min(score, 99)
     return score, max(10, round(score * 0.45)), min(85, max(12, int((score - 40) * 0.8)))
 
+def channel_key_for_ccu(ccu: int) -> str:
+    if ccu >= 500:
+        return "priority"
+    if ccu < 100:
+        return "tiny"
+    return "normal"
+
 def build_forecast_chart(history: list[tuple], universe_id: int, current_ccu: int) -> discord.File:
     now = datetime.now(timezone.utc)
     history = history[-5:]
@@ -185,21 +192,13 @@ class RoSearchBot(commands.Bot):
             return None
 
     def pick_channel(self, ccu: int):
-        if ccu >= 500:
-            channel_id = self.discovery_channels.get("priority") or PRIORITY_CHANNEL_ID
-        elif ccu < 100:
-            channel_id = self.discovery_channels.get("tiny") or TINY_CHANNEL_ID
-        else:
-            channel_id = self.discovery_channels.get("normal") or NORMAL_CHANNEL_ID
-        channel = self.get_channel(channel_id) if channel_id else None
-        if isinstance(channel, (discord.TextChannel, discord.Thread)):
-            return channel
-
-        channel_id = (
-            PRIORITY_CHANNEL_ID if ccu >= 500 and PRIORITY_CHANNEL_ID else
-            TINY_CHANNEL_ID if ccu < 100 and TINY_CHANNEL_ID else
-            NORMAL_CHANNEL_ID or TINY_CHANNEL_ID or PRIORITY_CHANNEL_ID
-        )
+        key = channel_key_for_ccu(ccu)
+        configured_id = {
+            "normal": NORMAL_CHANNEL_ID,
+            "tiny": TINY_CHANNEL_ID,
+            "priority": PRIORITY_CHANNEL_ID,
+        }[key]
+        channel_id = self.discovery_channels.get(key) or configured_id
         channel = self.get_channel(channel_id) if channel_id else None
         return channel if isinstance(channel, (discord.TextChannel, discord.Thread)) else None
 
@@ -220,21 +219,53 @@ class RoSearchBot(commands.Bot):
             title=game.get("name", "Unknown Roblox Game"),
             url=game_url,
             description=(
-                f"✨ **New Game Discovery**\n"
-                f"**Lead Score:** {score}/100 • **Outreach Reward:** {reward} SP\n"
-                f"**Universe ID:** {uid}\n\n"
-                f"📊 **Current Stats**\n"
-                f"Players Online: **{ccu:,}**\nTotal Visits: **{visits:,}**\nFavorites: **{favorites:,}**\n"
-                f"Like Ratio: **{ratio}%** ({votes.get('up', 0):,} up / {votes.get('down', 0):,} down)\n\n"
-                f"🚀 **Surge Signal:** {surge}% heuristic score; not a guarantee of future growth.\n\n"
-                f"🔗 **Discord:** {invite or 'Not found'}\n"
-                f"📈 **RoMonitor:** {monitor_url}\n\n"
-                f"**Creator:** {creator.get('name', 'Unknown')}\n"
-                f"**Created:** {str(game.get('created', 'Unknown'))[:10]}\n"
-                f"**Updated:** {str(game.get('updated', 'Unknown'))[:10]}"
+                f"📈 **Rising Discovery!**\n"
+                f"**Score:** {score}/100 • **Verified Outreach Reward:** {reward} SP\n"
+                f"📅 **Created:** {str(game.get('created', 'Unknown'))[:10]}\n"
+                f"🎯 **Universe ID:** `{uid}`\n\n"
+                f"🔮 **Surge Signal:** {surge}% heuristic score; not a guarantee of growth."
             ),
             color=discord.Color.green(),
             timestamp=datetime.now(timezone.utc)
+        )
+        embed.add_field(
+            name="🎮 Game Signals",
+            value=(
+                f"500+ CCU threshold: **{'Yes' if ccu >= 500 else 'No'}**\n"
+                f"Under 250K visits: **{'Yes' if visits < 250_000 else 'No'}**\n"
+                f"Combined target fit: **{'Yes' if ccu >= 500 and visits < 250_000 else 'No'}**\n"
+                f"Surge signal: **{surge}%** (heuristic, not a probability)"
+            ),
+            inline=True,
+        )
+        embed.add_field(
+            name="📊 Engagement",
+            value=(
+                f"Players Online: **{ccu:,}**\n"
+                f"Total Visits: **{visits:,}**\n"
+                f"Favorites: **{favorites:,}**\n"
+                f"Rating: **{ratio}%**\n"
+                f"Likes: **{votes.get('up', 0):,}** | Dislikes: **{votes.get('down', 0):,}**"
+            ),
+            inline=True,
+        )
+        embed.add_field(
+            name="🔗 Links",
+            value=(
+                f"**Roblox:** [Open Experience]({game_url})\n"
+                f"**Discord:** {invite}\n"
+                f"**RoMonitor:** [View Stats]({monitor_url})"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Metadata",
+            value=(
+                f"Genre: **{game.get('genre') or 'Unknown'}**\n"
+                f"Creator: **{creator.get('name', 'Unknown')}**\n"
+                f"Updated: **{str(game.get('updated', 'Unknown'))[:10]}**"
+            ),
+            inline=False,
         )
         if icon:
             embed.set_thumbnail(url=icon)
@@ -260,37 +291,46 @@ class RoSearchBot(commands.Bot):
         setup_error = await self.ensure_discovery_channels()
         if setup_error:
             return setup_error
-        keyword = random.choice(SEARCH_KEYWORDS)
+        keywords = random.sample(SEARCH_KEYWORDS, k=min(3, len(SEARCH_KEYWORDS)))
         timeout = aiohttp.ClientTimeout(total=30)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            ids = await rbx.search_games_by_keyword(session, keyword, 50)
-            fresh = []
-            for uid in ids:
-                if not await db.game_exists(uid):
-                    fresh.append(uid)
-            if not fresh:
-                return f"Scanned **{keyword}**; no new games found among {len(ids)} results."
+            posted = {"tiny": 0, "normal": 0, "priority": 0}
+            found = {"tiny": 0, "normal": 0, "priority": 0}
+            candidate_ids = set()
+            for keyword in keywords:
+                candidate_ids.update(await rbx.search_games_by_keyword(session, keyword, 50))
+
+            existing_ids = await db.existing_game_ids(list(candidate_ids))
+            fresh = list(candidate_ids - existing_ids)
             random.shuffle(fresh)
-            details = await rbx.fetch_batch_game_details(session, fresh[:50])
-            votes = await rbx.fetch_batch_votes(session, [g["id"] for g in details])
-            posted = 0
+            details = await rbx.fetch_batch_game_details(session, fresh)
+            votes = await rbx.fetch_batch_votes(session, [game["id"] for game in details])
             for game in details:
-                if posted >= max_posts:
-                    break
                 ccu = int(game.get("playing") or 0)
                 visits = int(game.get("visits") or 0)
                 vote = votes.get(int(game["id"]), {"ratio": 0, "up": 0, "down": 0})
                 if ccu < 15 or visits < 5000 or vote["ratio"] < 55:
                     continue
+
+                channel_key = channel_key_for_ccu(ccu)
+                if posted[channel_key] >= max_posts:
+                    continue
+                found[channel_key] += 1
                 channel = self.pick_channel(ccu)
                 if not channel:
                     continue
                 try:
                     await self.post_lead(session, game, vote, channel)
-                    posted += 1
+                    posted[channel_key] += 1
                 except discord.HTTPException as exc:
                     print(f"[Post Error] {exc}")
-            return f"Scan complete for **{keyword}** — posted {posted} new lead(s)."
+
+            counts = ", ".join(
+                f"{key} games: "
+                f"{posted[key]} posted / {found[key]} eligible"
+                for key in ("tiny", "normal", "priority")
+            )
+            return f"Scanned {', '.join(keywords)}. {counts}."
 
     @tasks.loop(minutes=2)
     async def auto_scanner(self):

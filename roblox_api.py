@@ -1,12 +1,14 @@
 import re
-import uuid
 import aiohttp
-from urllib.parse import quote
 
 ROBLOX_SEARCH = "https://catalog.roblox.com/v1/search/items/details"
 GAME_DETAILS = "https://games.roblox.com/v1/games"
 VOTES_URL = "https://games.roblox.com/v1/games/votes"
 ICON_URL = "https://thumbnails.roblox.com/v1/games/icons"
+DISCORD_INVITE_RE = re.compile(
+    r"https?://(?:www\.)?(?:discord\.gg|discord\.com/invite)/[A-Za-z0-9-]+",
+    re.I,
+)
 
 def _headers():
     return {"User-Agent": "Mozilla/5.0 RoSearchBot/1.0", "Accept": "application/json"}
@@ -73,19 +75,16 @@ async def fetch_game_icon(session: aiohttp.ClientSession, universe_id: int) -> s
     items = data.get("data", [])
     return items[0].get("imageUrl") if items else None
 
-async def deep_find_discord(session: aiohttp.ClientSession, game: dict) -> str | None:
+async def deep_find_discord(session: aiohttp.ClientSession, game: dict) -> str:
     candidates = []
-    root_place = game.get("rootPlaceId")
     universe_id = game.get("id")
-    if root_place:
-        details = await _json(session, f"https://games.roblox.com/v1/games/{root_place}/servers/Public", params={"sortOrder": "Asc", "limit": 1})
-        # Intentionally no server-derived links; this endpoint is only a harmless fallback request.
     if universe_id:
         social = await _json(session, f"https://games.roblox.com/v1/games/{universe_id}/social-links")
         for item in social.get("data", []):
             url = item.get("url", "")
-            if "discord.gg/" in url or "discord.com/invite/" in url:
-                candidates.append(url)
+            match = DISCORD_INVITE_RE.search(url)
+            if match:
+                candidates.append(match.group(0))
     description = game.get("description") or ""
-    candidates.extend(re.findall(r"https?://(?:www\.)?(?:discord\.gg|discord\.com/invite)/[A-Za-z0-9-]+", description, re.I))
-    return candidates[0] if candidates else None
+    candidates.extend(DISCORD_INVITE_RE.findall(description))
+    return candidates[0] if candidates else "Not Linked"

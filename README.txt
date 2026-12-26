@@ -34,6 +34,9 @@ the discovery channels to `🔹・normal-games`, `🎮・tiny-games`, and
 not modified. The bot must already be invited to that server with Manage
 Channels, View Channels, Send Messages, Embed Links, Attach Files, and thread
 permissions.
+The scanner runs every two minutes, checks three rotating search terms per
+pass, and can post up to `MAX_POSTS_PER_SCAN` eligible games in each CCU
+channel per pass.
 
 Use `/ticketpanel` to post a support panel. Its button creates one private
 ticket per member under `---Gamebot---`; the opener or staff with Manage
