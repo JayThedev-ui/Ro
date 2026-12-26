@@ -53,7 +53,12 @@ game/link, owner contact, CCU history, analytics availability, and seller
 interest; scouts add screenshots in the private ticket. Closed tickets are
 archived for records. Category role permissions control staff access.
 `/talentpanel` is no longer available; existing talent application panels keep
-working.
+working. New applications are posted to `TALENT_APPLICATION_CHANNEL_ID`, or
+the current server's `#application-review` channel if no channel ID is set.
+Staff with Manage Server or Manage Messages in the review channel can accept
+or deny each application from its buttons; the decision is saved and the
+applicant is notified by DM. Keep `#application-review` private to staff who
+should see applicant details.
 
 In the acquisitions server, scouts can use `/scout-invite` and
 `/referral-submit`. Referrals stay pending until an executive checks the

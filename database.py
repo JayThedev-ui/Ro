@@ -102,9 +102,25 @@ async def init_db():
                 ai_tools TEXT NOT NULL DEFAULT '',
                 availability TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending',
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                reviewed_by INTEGER,
+                reviewed_at INTEGER,
+                review_message_id INTEGER
             )
         """)
+        talent_columns = await _columns(db, "talent_applications")
+        if "reviewed_by" not in talent_columns:
+            await db.execute(
+                "ALTER TABLE talent_applications ADD COLUMN reviewed_by INTEGER"
+            )
+        if "reviewed_at" not in talent_columns:
+            await db.execute(
+                "ALTER TABLE talent_applications ADD COLUMN reviewed_at INTEGER"
+            )
+        if "review_message_id" not in talent_columns:
+            await db.execute(
+                "ALTER TABLE talent_applications ADD COLUMN review_message_id INTEGER"
+            )
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS scout_invites (
@@ -596,3 +612,43 @@ async def create_talent_application(data: dict) -> int:
         ))
         await db.commit()
         return cur.lastrowid
+
+async def get_talent_application(application_id: int) -> dict | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM talent_applications WHERE id=?",
+            (application_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+async def set_talent_application_review_message(
+    application_id: int,
+    message_id: int,
+) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            UPDATE talent_applications
+            SET review_message_id=?
+            WHERE id=? AND status='pending' AND review_message_id IS NULL
+        """, (message_id, application_id))
+        await db.commit()
+        return cur.rowcount > 0
+
+async def resolve_talent_application(
+    application_id: int,
+    status: str,
+    reviewer_id: int,
+    review_message_id: int,
+) -> bool:
+    if status not in {"accepted", "denied"}:
+        raise ValueError("Talent application status must be accepted or denied.")
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            UPDATE talent_applications
+            SET status=?, reviewed_by=?, reviewed_at=?
+            WHERE id=? AND status='pending' AND review_message_id=?
+        """, (status, reviewer_id, int(time.time()), application_id, review_message_id))
+        await db.commit()
+        return cur.rowcount > 0

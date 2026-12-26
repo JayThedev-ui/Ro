@@ -1,12 +1,17 @@
 import logging
+import re
 import discord
 
 import database as db
-from config import TALENT_APPLICATION_CHANNEL_ID, TALENT_SKILL_ROLE_NAMES
+from config import (
+    TALENT_APPLICATION_CHANNEL_ID,
+    TALENT_SKILL_ROLE_NAMES,
+)
 
 LOGGER = logging.getLogger(__name__)
 
 TALENT_CATEGORIES = TALENT_SKILL_ROLE_NAMES
+APPLICATION_TITLE_RE = re.compile(r"^Talent Application #(\d+)$")
 
 async def report_interaction_error(
     interaction: discord.Interaction,
@@ -69,6 +74,28 @@ class TalentApplicationModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        review_channel = (
+            discord.utils.find(
+                lambda channel: channel.name.casefold() == "application-review",
+                guild.text_channels,
+            )
+            if guild
+            else None
+        )
+        if not isinstance(review_channel, (discord.TextChannel, discord.Thread)):
+            review_channel = (
+                interaction.client.get_channel(TALENT_APPLICATION_CHANNEL_ID)
+                if TALENT_APPLICATION_CHANNEL_ID
+                else None
+            )
+        if not isinstance(review_channel, (discord.TextChannel, discord.Thread)):
+            return await interaction.followup.send(
+                "The application was not submitted because the `application-review` channel "
+                "could not be found. Ask a server administrator to configure it.",
+                ephemeral=True,
+            )
+
         data = {
             "discord_id": interaction.user.id,
             "discord_name": str(interaction.user),
@@ -94,23 +121,163 @@ class TalentApplicationModal(discord.ui.Modal):
         embed.add_field(name="Experience", value=data["experience"], inline=False)
         embed.add_field(name="AI / MCP Tools", value=data["ai_tools"], inline=False)
         embed.add_field(name="Availability", value=data["availability"], inline=False)
+        embed.add_field(name="Status", value="Pending review", inline=False)
 
-        review_channel = (
-            interaction.client.get_channel(TALENT_APPLICATION_CHANNEL_ID)
-            if TALENT_APPLICATION_CHANNEL_ID
-            else None
-        )
-        if not isinstance(review_channel, (discord.TextChannel, discord.Thread)):
+        try:
+            review_message = await review_channel.send(
+                embed=embed,
+                view=TalentApplicationReviewView(disabled=True),
+            )
+            bound = await db.set_talent_application_review_message(
+                application_id,
+                review_message.id,
+            )
+            if not bound:
+                raise RuntimeError(
+                    f"Could not bind review message to application #{application_id}"
+                )
+            await review_message.edit(view=TalentApplicationReviewView())
+        except (discord.HTTPException, RuntimeError):
+            LOGGER.exception("Failed to post talent application #%s for review", application_id)
             return await interaction.followup.send(
-                "Application saved, but no valid talent review channel is configured.",
+                f"Application #{application_id} was saved, but I couldn't post it for review. "
+                "Please contact a server administrator.",
+                ephemeral=True,
+            )
+        await interaction.followup.send(
+            f"Application #{application_id} submitted to the review team for **{self.category}**.",
+            ephemeral=True,
+        )
+
+
+class TalentApplicationReviewView(discord.ui.View):
+    def __init__(self, disabled: bool = False):
+        super().__init__(timeout=None)
+        if disabled:
+            for component in self.children:
+                component.disabled = True
+
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item,
+    ):
+        await report_interaction_error(interaction, error, "Talent application review")
+
+    async def resolve(self, interaction: discord.Interaction, status: str):
+        can_review = bool(
+            interaction.guild
+            and interaction.user.guild_permissions.manage_guild
+        )
+        if isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
+            can_review = can_review or interaction.channel.permissions_for(
+                interaction.user
+            ).manage_messages
+        if not can_review:
+            return await interaction.response.send_message(
+                "Only authorized application staff can accept or deny applications.",
+                ephemeral=True,
+            )
+        if not interaction.message.embeds:
+            return await interaction.response.send_message(
+                "This message is missing its application details.",
+                ephemeral=True,
+            )
+        match = APPLICATION_TITLE_RE.match(interaction.message.embeds[0].title or "")
+        if not match:
+            return await interaction.response.send_message(
+                "This message is not a recognized talent application.",
                 ephemeral=True,
             )
 
-        await review_channel.send(embed=embed)
+        application_id = int(match.group(1))
+        await interaction.response.defer(ephemeral=True)
+        application = await db.get_talent_application(application_id)
+        if (
+            not application
+            or application["review_message_id"] != interaction.message.id
+        ):
+            return await interaction.followup.send(
+                "This is not the registered review message for that application.",
+                ephemeral=True,
+            )
+        changed = await db.resolve_talent_application(
+            application_id,
+            status,
+            interaction.user.id,
+            interaction.message.id,
+        )
+        if not changed:
+            return await interaction.followup.send(
+                "This application was already reviewed or could not be found.",
+                ephemeral=True,
+            )
+
+        embed = interaction.message.embeds[0].copy()
+        decision = "Accepted" if status == "accepted" else "Denied"
+        embed.color = (
+            discord.Color.green()
+            if status == "accepted"
+            else discord.Color.red()
+        )
+        embed.set_field_at(
+            len(embed.fields) - 1,
+            name="Status",
+            value=f"{decision} by {interaction.user.mention}",
+            inline=False,
+        )
+        embed.set_footer(text=f"Reviewed by {interaction.user}")
+        disabled_view = TalentApplicationReviewView()
+        for component in disabled_view.children:
+            component.disabled = True
+        await interaction.message.edit(embed=embed, view=disabled_view)
+
+        dm_result = "Applicant notified."
+        if application:
+            try:
+                applicant = await interaction.client.fetch_user(application["discord_id"])
+                await applicant.send(
+                    f"Your **{application['category']}** talent application "
+                    f"(#{application_id}) was **{decision.lower()}**."
+                )
+            except discord.Forbidden:
+                dm_result = "Applicant's DMs are closed; the decision was recorded."
+            except discord.HTTPException:
+                LOGGER.exception(
+                    "Could not notify applicant %s about application #%s",
+                    application["discord_id"],
+                    application_id,
+                )
+                dm_result = "The decision was recorded, but I couldn't DM the applicant."
         await interaction.followup.send(
-            f"Application #{application_id} submitted for the **{self.category}** team.",
+            f"Application **#{application_id}** {decision.lower()}. {dm_result}",
             ephemeral=True,
         )
+
+    @discord.ui.button(
+        label="Accept",
+        style=discord.ButtonStyle.success,
+        custom_id="talent:review:accept",
+    )
+    async def accept_application(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ):
+        await self.resolve(interaction, "accepted")
+
+    @discord.ui.button(
+        label="Deny",
+        style=discord.ButtonStyle.danger,
+        custom_id="talent:review:deny",
+    )
+    async def deny_application(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ):
+        await self.resolve(interaction, "denied")
 
 
 class TalentPanelView(discord.ui.View):
@@ -144,3 +311,4 @@ class TalentPanelView(discord.ui.View):
 
 async def setup(bot):
     bot.add_view(TalentPanelView())
+    bot.add_view(TalentApplicationReviewView())
