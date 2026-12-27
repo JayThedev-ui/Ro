@@ -1,297 +1,509 @@
-import logging
-import re
-import time
+import io
+import random
+from datetime import datetime, timedelta, timezone
+
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
 import database as db
-from config import MAIN_SERVER_GUILD_ID, PRIORITY_CHANNEL_ID
-from tickets import (
-    TICKET_TOPIC_PREFIX,
-    TicketCloseView,
-    archive_ticket_channel,
-    ensure_ticket_category,
+import roblox_api as rbx
+from claims import PersistentClaimView
+from config import (
+    DISCORD_TOKEN,
+    GUILD_ID,
+    SCAN_INTERVAL_MINUTES,
+    CCU_TRACK_INTERVAL_MINUTES,
+    MAX_POSTS_PER_SCAN
 )
 
-OWNER_ID_PATTERN = re.compile(r"\b(\d{17,20})\b")
-LOGGER = logging.getLogger(__name__)
 
-class PersistentClaimView(discord.ui.View):
+SEARCH_KEYWORDS = [
+    "simulator", "tycoon", "obby", "rng", "anime",
+    "tower defense", "horror", "survival", "fighting",
+    "battlegrounds", "pet", "steal", "roleplay", "strategy"
+]
+
+
+def lead_score(
+    ccu: int,
+    visits: int,
+    ratio: float,
+    favorites: int
+) -> tuple[int, int, int]:
+    score = 45
+    score += 25 if ccu >= 500 else 18 if ccu >= 150 else 12 if ccu >= 50 else 6
+    score += 18 if ratio >= 85 else 12 if ratio >= 72 else 6 if ratio >= 60 else 0
+    score += 7 if visits >= 100_000 else 4 if visits >= 20_000 else 0
+    score += 5 if favorites >= 500 else 0
+
+    score = min(score, 99)
+    reward = max(10, round(score * 0.45))
+    surge = min(85, max(12, int((score - 40) * 0.8)))
+
+    return score, reward, surge
+
+
+def build_forecast_chart(
+    history: list[tuple],
+    universe_id: int,
+    current_ccu: int
+) -> discord.File:
+    now = datetime.now(timezone.utc)
+    history = history[-5:]
+
+    if len(history) >= 2:
+        dates = [
+            datetime.fromtimestamp(ts, timezone.utc).strftime("%m-%d")
+            for ts, _ in history
+        ]
+        values = [int(ccu) for _, ccu in history]
+    else:
+        dates = [
+            (now - timedelta(days=i)).strftime("%m-%d")
+            for i in range(4, 0, -1)
+        ] + ["Now"]
+
+        base = max(5, int(current_ccu * 0.12))
+        values = [
+            base,
+            int(base * 1.4),
+            int(current_ccu * 0.35),
+            int(current_ccu * 0.6),
+            current_ccu
+        ]
+
+    future_dates = [
+        (now + timedelta(days=i)).strftime("%m-%d")
+        for i in range(1, 8)
+    ]
+
+    labels = dates + future_dates
+    x_hist = list(range(len(dates)))
+    x_future = list(range(len(dates) - 1, len(labels)))
+
+    upper = [values[-1]] + [
+        int(current_ccu * (1 + 0.25 * i))
+        for i in range(1, 8)
+    ]
+    lower = [values[-1]] + [
+        max(1, int(current_ccu * (0.5 + 0.02 * i)))
+        for i in range(1, 8)
+    ]
+
+    fig, ax = plt.subplots(figsize=(7, 2.7), dpi=120)
+    fig.patch.set_facecolor("#2b2d31")
+    ax.set_facecolor("#2b2d31")
+
+    ax.plot(x_hist, values, linewidth=2.2)
+    ax.fill_between(x_hist, values, alpha=0.2)
+    ax.fill_between(x_future, lower, upper, alpha=0.18)
+    ax.plot(x_future, lower, linestyle="--", linewidth=1)
+
+    ax.set_xticks(range(len(labels)))
+    ax.set_xticklabels(labels, color="#b5bac1", fontsize=7)
+    ax.tick_params(axis="y", colors="#b5bac1", labelsize=7)
+
+    ax.set_title(
+        f"CCU history + illustrative 7-day range • Universe {universe_id}",
+        color="white",
+        fontsize=8
+    )
+    ax.grid(axis="y", alpha=0.15)
+
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+
+    plt.tight_layout()
+
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format="png", facecolor=fig.get_facecolor())
+    plt.close(fig)
+
+    buffer.seek(0)
+    return discord.File(buffer, filename="rosearch_forecast.png")
+
+
+class RoSearchBot(commands.Bot):
     def __init__(self):
-        super().__init__(timeout=None)
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.members = True
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
-        LOGGER.error(
-            "Claim panel interaction failed",
-            exc_info=(type(error), error, error.__traceback__),
+        super().__init__(
+            command_prefix="!",
+            intents=intents
         )
-        message = "That action failed. Please try again or contact staff."
-        if interaction.response.is_done():
-            await interaction.followup.send(message, ephemeral=True)
-        else:
-            await interaction.response.send_message(message, ephemeral=True)
 
-    @staticmethod
-    def universe_id_from_message(message: discord.Message) -> int | None:
-        if not message.embeds:
-            return None
-        text = message.embeds[0].description or ""
-        match = re.search(r"Universe ID:\s*\**\s*`?(\d+)`?", text)
-        return int(match.group(1)) if match else None
+    async def setup_hook(self):
+        await db.init_db()
 
-    @discord.ui.button(label="Claim", style=discord.ButtonStyle.success, custom_id="rosearch:claim")
-    async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True)
-        uid = self.universe_id_from_message(interaction.message)
-        if not uid:
-            return await interaction.followup.send("I couldn't identify this game. Please contact staff.", ephemeral=True)
-        game = await db.get_game(uid)
-        if not game:
-            return await interaction.followup.send("This game is no longer in the database.", ephemeral=True)
-        if (
-            game["status"] == "claimed"
-            and (game.get("claim_expires_at") or 0) <= time.time()
+        for extension in (
+            "claims",
+            "deals",
+            "assistant",
+            "exam"
         ):
-            await db.reset_expired_claim(uid)
-            game = await db.get_game(uid)
-        if game["status"] == "verified":
-            return await interaction.followup.send("This lead has already been verified.", ephemeral=True)
-        if game["status"] == "claimed" and (game.get("claim_expires_at") or 0) > time.time():
-            if game.get("claimed_by") == interaction.user.id and game.get("claim_channel_id"):
-                return await interaction.followup.send(
-                    f"Your claim ticket is already open: <#{game['claim_channel_id']}>.",
-                    ephemeral=True,
+            await self.load_extension(extension)
+
+        await self.tree.sync()
+
+        self.auto_scanner.change_interval(
+            minutes=SCAN_INTERVAL_MINUTES
+        )
+        self.ccu_tracker.change_interval(
+            minutes=CCU_TRACK_INTERVAL_MINUTES
+        )
+
+        self.auto_scanner.start()
+        self.ccu_tracker.start()
+
+    async def get_feature_channel(self, feature: str):
+        """
+        Gets a channel assigned to a feature for this bot's own server.
+        The dashboard will eventually manage these assignments.
+        """
+        if not GUILD_ID:
+            print("[Channel Routing] GUILD_ID is missing.")
+            return None
+
+        channel_id = await db.get_channel_assignment(
+            feature,
+            GUILD_ID
+        )
+
+        if not channel_id:
+            print(f"[Channel Routing] No channel assigned to {feature}.")
+            return None
+
+        channel = self.get_channel(channel_id)
+
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(channel_id)
+            except (
+                discord.NotFound,
+                discord.Forbidden,
+                discord.HTTPException
+            ):
+                print(
+                    f"[Channel Routing] Cannot access channel {channel_id}."
                 )
-            return await interaction.followup.send(f"Already claimed by <@{game['claimed_by']}>.", ephemeral=True)
-        active = await db.get_active_claim_for_user(interaction.user.id)
-        if active:
-            return await interaction.followup.send(f"You already have an active claim for **{active['name']}**.", ephemeral=True)
+                return None
 
-        guild = interaction.guild
-        if not guild or guild.id != MAIN_SERVER_GUILD_ID:
-            return await interaction.followup.send(
-                "Claim tickets can only be opened in the main server.",
-                ephemeral=True,
-            )
+        if not isinstance(
+            channel,
+            (discord.TextChannel, discord.Thread)
+        ):
+            return None
+
+        if channel.guild.id != GUILD_ID:
+            print("[Channel Routing] Rejected a channel from another server.")
+            return None
+
+        return channel
+
+    async def post_lead(
+        self,
+        session,
+        game,
+        votes,
+        channel
+    ):
+        uid = int(game["id"])
+        ccu = int(game.get("playing") or 0)
+        visits = int(game.get("visits") or 0)
+        favorites = int(game.get("favoritedCount") or 0)
+        ratio = float(votes.get("ratio") or 0)
+
+        score, reward, surge = lead_score(
+            ccu,
+            visits,
+            ratio,
+            favorites
+        )
+
+        invite = await rbx.deep_find_discord(session, game)
+        icon = await rbx.fetch_game_icon(session, uid)
+
+        creator = game.get("creator") or {}
+        place_id = game.get("rootPlaceId")
+
+        game_url = (
+            f"https://www.roblox.com/games/{place_id}"
+            if place_id
+            else f"https://www.roblox.com/games?universeId={uid}"
+        )
+
+        monitor_url = (
+            f"https://romonitorstats.com/experience/{place_id}/"
+            if place_id
+            else "https://romonitorstats.com/"
+        )
+
+        embed = discord.Embed(
+            title=game.get("name", "Unknown Roblox Game"),
+            url=game_url,
+            description=(
+                f"✨ **New Game Discovery**\n"
+                f"**Lead Score:** {score}/100 • "
+                f"**Outreach Reward:** {reward} SP\n"
+                f"**Universe ID:** {uid}\n\n"
+                f"📊 **Current Stats**\n"
+                f"Players Online: **{ccu:,}**\n"
+                f"Total Visits: **{visits:,}**\n"
+                f"Favorites: **{favorites:,}**\n"
+                f"Like Ratio: **{ratio}%** "
+                f"({votes.get('up', 0):,} up / "
+                f"{votes.get('down', 0):,} down)\n\n"
+                f"🚀 **Surge Signal:** {surge}% heuristic score; "
+                f"not a guarantee of future growth.\n\n"
+                f"🔗 **Discord:** {invite or 'Not found'}\n"
+                f"📈 **RoMonitor:** {monitor_url}\n\n"
+                f"**Creator:** {creator.get('name', 'Unknown')}\n"
+                f"**Created:** {str(game.get('created', 'Unknown'))[:10]}\n"
+                f"**Updated:** {str(game.get('updated', 'Unknown'))[:10]}"
+            ),
+            color=discord.Color.green(),
+            timestamp=datetime.now(timezone.utc)
+        )
+
+        if icon:
+            embed.set_thumbnail(url=icon)
+
+        chart = build_forecast_chart([], uid, ccu)
+        embed.set_image(url="attachment://rosearch_forecast.png")
+
+        message = await channel.send(
+            embed=embed,
+            file=chart,
+            view=PersistentClaimView()
+        )
+
+        thread_id = None
+
         try:
-            category = await ensure_ticket_category(guild)
+            thread = await message.create_thread(
+                name=f"{game.get('name', 'Game')[:75]} • Outreach"
+            )
+            thread_id = thread.id
+
+            await thread.send(
+                "Use the Claim button to reserve this lead for two hours "
+                "and submit outreach proof by DM."
+            )
         except discord.HTTPException:
-            LOGGER.exception("Could not ensure the Tickets category for a game claim")
-            return await interaction.followup.send(
-                "I couldn't access the Tickets category. Please contact staff.",
-                ephemeral=True,
-            )
+            pass
 
-        expiry = await db.claim_game(uid, interaction.user.id)
-        if not expiry:
-            return await interaction.followup.send("Someone else claimed this lead first. Refresh and try another.", ephemeral=True)
+        await db.save_new_game({
+            "universe_id": uid,
+            "place_id": place_id,
+            "name": game.get("name", "Unknown"),
+            "creator_id": creator.get("id"),
+            "creator_type": creator.get("type"),
+            "creator_name": creator.get("name"),
+            "discord_invite": invite,
+            "playing": ccu,
+            "visits": visits,
+            "channel_id": channel.id,
+            "message_id": message.id,
+            "thread_id": thread_id
+        }, sp_value=reward)
 
-        safe_name = re.sub(r"[^a-z0-9-]+", "-", game["name"].casefold()).strip("-")[:55] or "game"
-        overwrites = dict(category.overwrites)
-        overwrites[guild.default_role] = discord.PermissionOverwrite(view_channel=False)
-        overwrites[interaction.user] = discord.PermissionOverwrite(
-            view_channel=True,
-            send_messages=True,
-            read_message_history=True,
-            attach_files=True,
-            embed_links=True,
-        )
-        if guild.me:
-            overwrites[guild.me] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True,
-                manage_channels=True,
-                manage_messages=True,
-                attach_files=True,
-                embed_links=True,
-            )
+    async def run_scan_pass(
+        self,
+        max_posts: int = MAX_POSTS_PER_SCAN
+    ):
+        if not GUILD_ID:
+            return "GUILD_ID is missing from the hosting environment."
 
-        claim_channel = None
-        try:
-            claim_channel = await guild.create_text_channel(
-                name=f"claim-{safe_name}-{interaction.user.id}",
-                category=category,
-                overwrites=overwrites,
-                topic=f"{TICKET_TOPIC_PREFIX}{interaction.user.id}:claim:{uid}",
-                reason=f"Private scout claim ticket for game {uid}",
-            )
-            if not await db.set_claim_channel(uid, interaction.user.id, claim_channel.id):
-                raise RuntimeError("The claim ticket could not be linked to the active claim.")
+        channel = await self.get_feature_channel("game_discoveries")
 
-            embed = discord.Embed(
-                title=f"Scout Claim: {game['name']}",
-                description=(
-                    f"Claimed by {interaction.user.mention} until "
-                    f"<t:{expiry}:F> (<t:{expiry}:R>).\n"
-                    f"[Open Roblox experience](https://www.roblox.com/games/{game.get('place_id') or uid})"
-                ),
-                color=discord.Color.blurple(),
-            )
-            embed.add_field(
-                name="What to do",
-                value=(
-                    "Contact the game owner professionally and ask whether they are interested "
-                    "in discussing a potential acquisition. Do not make financial offers, promise "
-                    "amounts, or negotiate terms on GoBig Studios' behalf."
-                ),
-                inline=False,
-            )
-            embed.add_field(
-                name="Submit outreach proof here",
-                value=(
-                    "Within 2 hours, send **the owner's numeric Discord ID (17–20 digits) and "
-                    "an image screenshot showing your outreach in the same message in this ticket**. "
-                    "Staff will verify it and record your scout points."
-                ),
-                inline=False,
-            )
-            await claim_channel.send(
-                content=f"{interaction.user.mention} — this is your private claim ticket.",
-                embed=embed,
-                view=TicketCloseView(),
-            )
-        except (discord.HTTPException, RuntimeError):
-            LOGGER.exception("Could not create ticket for claim of game %s", uid)
-            await db.release_claim(uid, interaction.user.id)
-            if claim_channel:
-                try:
-                    await claim_channel.delete(reason="Claim ticket setup failed; releasing the claim")
-                except discord.HTTPException:
-                    LOGGER.exception("Could not remove incomplete claim ticket %s", claim_channel.id)
-            return await interaction.followup.send(
-                "I couldn't create your claim ticket, so the claim was released. Please try again.",
-                ephemeral=True,
-            )
-
-        await interaction.followup.send(
-            f"Claimed **{game['name']}**. Your private ticket is {claim_channel.mention}; "
-            "submit the owner's Discord ID and outreach screenshot there within 2 hours.",
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="Priority", style=discord.ButtonStyle.primary, custom_id="rosearch:priority")
-    async def priority(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True)
-        uid = self.universe_id_from_message(interaction.message)
-        game = await db.get_game(uid) if uid else None
-        discovery_channels = getattr(interaction.client, "discovery_channels", {})
-        priority_channel_id = discovery_channels.get("priority") or PRIORITY_CHANNEL_ID
-        channel = interaction.client.get_channel(priority_channel_id) if priority_channel_id else None
-        if not game:
-            return await interaction.followup.send("Game not found.", ephemeral=True)
         if not channel:
-            return await interaction.followup.send("Priority channel is not configured or unavailable.", ephemeral=True)
-        embed = interaction.message.embeds[0].copy()
-        embed.color = discord.Color.blurple()
-        await channel.send(content=f"🚨 Priority lead flagged by {interaction.user.mention}", embed=embed, view=PersistentClaimView())
-        await interaction.followup.send("Priority lead posted.", ephemeral=True)
+            return (
+                "No Game Discoveries channel is assigned. "
+                "Assign one in the dashboard first."
+            )
 
-class ClaimsCog(commands.Cog):
-    def __init__(self, bot: commands.Bot):
-        self.bot = bot
-        self.expiry_loop.start()
+        keyword = random.choice(SEARCH_KEYWORDS)
+        timeout = aiohttp.ClientTimeout(total=30)
 
-    def cog_unload(self):
-        self.expiry_loop.cancel()
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            ids = await rbx.search_games_by_keyword(
+                session,
+                keyword,
+                50
+            )
+
+            fresh = []
+
+            for uid in ids:
+                if not await db.game_exists(uid):
+                    fresh.append(uid)
+
+            if not fresh:
+                return (
+                    f"Scanned **{keyword}**; no new games found "
+                    f"among {len(ids)} results."
+                )
+
+            random.shuffle(fresh)
+
+            details = await rbx.fetch_batch_game_details(
+                session,
+                fresh[:50]
+            )
+
+            votes = await rbx.fetch_batch_votes(
+                session,
+                [game["id"] for game in details]
+            )
+
+            posted = 0
+
+            for game in details:
+                if posted >= max_posts:
+                    break
+
+                ccu = int(game.get("playing") or 0)
+                visits = int(game.get("visits") or 0)
+
+                vote = votes.get(
+                    int(game["id"]),
+                    {"ratio": 0, "up": 0, "down": 0}
+                )
+
+                if ccu < 15 or visits < 5000 or vote["ratio"] < 55:
+                    continue
+
+                try:
+                    await self.post_lead(
+                        session,
+                        game,
+                        vote,
+                        channel
+                    )
+                    posted += 1
+                except discord.HTTPException as exc:
+                    print(f"[Post Error] {exc}")
+
+            return (
+                f"Scan complete for **{keyword}** — "
+                f"posted {posted} new lead(s)."
+            )
 
     @tasks.loop(minutes=2)
-    async def expiry_loop(self):
-        for game in await db.get_expired_claims():
-            await db.reset_expired_claim(game["universe_id"])
-            channel = self.bot.get_channel(game.get("channel_id") or 0)
-            if channel and game.get("message_id"):
-                try:
-                    msg = await channel.fetch_message(game["message_id"])
-                    await msg.edit(view=PersistentClaimView())
-                except (discord.HTTPException, AttributeError):
-                    pass
-            claim_channel = self.bot.get_channel(game.get("claim_channel_id") or 0)
-            if isinstance(claim_channel, discord.TextChannel):
-                try:
-                    await claim_channel.send(
-                        f"⏰ The claim for **{game['name']}** expired. The lead is available again."
-                    )
-                    await archive_ticket_channel(
-                        claim_channel,
-                        game["claimed_by"],
-                        f"Claim expired for game {game['universe_id']}",
-                    )
-                except discord.HTTPException:
-                    LOGGER.exception("Could not archive expired claim ticket %s", claim_channel.id)
+    async def auto_scanner(self):
+        try:
+            result = await self.run_scan_pass()
+            print(f"[Scanner] {result}")
+        except Exception as exc:
+            print(f"[Scanner Error] {type(exc).__name__}: {exc}")
 
-    @expiry_loop.before_loop
-    async def before_expiry_loop(self):
-        await self.bot.wait_until_ready()
+    @auto_scanner.before_loop
+    async def before_auto_scanner(self):
+        await self.wait_until_ready()
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
-        if message.author.bot:
-            return
-        active = (
-            await db.get_active_claim_for_ticket(message.channel.id)
-            if message.guild
-            else await db.get_active_claim_for_user(message.author.id)
+    @tasks.loop(minutes=30)
+    async def ccu_tracker(self):
+        try:
+            ids = await db.get_tracked_universes()
+
+            if not ids:
+                return
+
+            async with aiohttp.ClientSession() as session:
+                games = await rbx.fetch_batch_game_details(
+                    session,
+                    ids
+                )
+
+                for game in games:
+                    await db.log_ccu_snapshot(
+                        int(game["id"]),
+                        int(game.get("playing") or 0),
+                        int(game.get("visits") or 0)
+                    )
+
+        except Exception as exc:
+            print(f"[CCU Tracker Error] {type(exc).__name__}: {exc}")
+
+    @ccu_tracker.before_loop
+    async def before_ccu_tracker(self):
+        await self.wait_until_ready()
+
+
+bot = RoSearchBot()
+
+
+@bot.tree.command(
+    name="forcescan",
+    description="Run a discovery scan immediately"
+)
+async def forcescan(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+
+    try:
+        result = await bot.run_scan_pass()
+        await interaction.followup.send(
+            result,
+            ephemeral=True
         )
-        if active and active["claimed_by"] != message.author.id:
-            return
-        if not active:
-            return
-        match = OWNER_ID_PATTERN.search(message.content)
-        image_attached = any((a.content_type or "").startswith("image/") for a in message.attachments)
-        if not match or not image_attached:
-            location = "in this ticket" if message.guild else "in the same DM"
-            await message.reply(
-                f"Please send both the owner's 17–20 digit Discord ID and a screenshot image {location}."
-            )
-            return
-        ok = await db.verify_claim(active["universe_id"], message.author.id, active["sp_value"])
-        if not ok:
-            return await message.reply("I couldn't verify that claim. It may have expired or already been processed.")
-        await message.reply(f"✅ Proof recorded for **{active['name']}**. You earned **{active['sp_value']} SP**.")
-        channel = self.bot.get_channel(active.get("channel_id") or 0)
-        if channel and active.get("message_id"):
-            try:
-                msg = await channel.fetch_message(active["message_id"])
-                embed = msg.embeds[0]
-                embed.color = discord.Color.purple()
-                embed.add_field(name="Verified Scout", value=message.author.mention, inline=False)
-                view = discord.ui.View()
-                view.add_item(discord.ui.Button(label="Verified", style=discord.ButtonStyle.secondary, disabled=True))
-                await msg.edit(embed=embed, view=view)
-            except (discord.HTTPException, IndexError):
-                pass
+    except Exception as exc:
+        await interaction.followup.send(
+            f"Scan failed: {type(exc).__name__}: {exc}",
+            ephemeral=True
+        )
 
-    @app_commands.command(name="scout", description="View a scout's points and verified activity")
-    async def scout(self, interaction: discord.Interaction, user: discord.Member | None = None):
-        await interaction.response.defer()
-        target = user or interaction.user
-        profile = await db.get_scout_profile(target.id)
-        referrals = await db.get_scout_referral_summary(target.id)
-        acquisition_summary = await db.get_scout_acquisition_summary(target.id)
-        embed = discord.Embed(title=f"Scout Profile — {target.display_name}", color=discord.Color.blurple())
-        embed.add_field(name="Scout Points", value=f"{profile['points']} SP")
-        embed.add_field(name="Verified Claims", value=str(profile["verified_claims"]))
-        embed.add_field(name="Approved Deals", value=str(profile["approved_gcs"]))
-        embed.add_field(name="Qualified Referrals", value=str(referrals["qualified"]))
-        embed.add_field(name="Proposed Referral Reward", value=f"{referrals['proposed_reward']:,} R$")
-        embed.add_field(name="Acquisition Tickets", value=str(acquisition_summary["submitted"]))
-        embed.add_field(name="Owner Responses", value=str(acquisition_summary["owner_responses"]))
-        embed.add_field(name="Qualified Opportunities", value=str(acquisition_summary["qualified"]))
-        embed.add_field(name="Acquired Games", value=str(acquisition_summary["acquired"]))
-        await interaction.followup.send(embed=embed)
 
-    @app_commands.command(name="setmain", description="Link this account to your main Discord account")
-    @app_commands.describe(main_account_id="Numeric Discord user ID of your main account")
-    async def setmain(self, interaction: discord.Interaction, main_account_id: str):
-        if not main_account_id.isdigit() or not (17 <= len(main_account_id) <= 20):
-            return await interaction.response.send_message("Enter a valid 17–20 digit Discord user ID.", ephemeral=True)
-        if int(main_account_id) == interaction.user.id:
-            return await interaction.response.send_message("That is already your current account.", ephemeral=True)
-        await interaction.response.defer(ephemeral=True)
-        await db.set_main_account(interaction.user.id, int(main_account_id))
-        await interaction.followup.send("Your scout points will be credited to the linked main account.", ephemeral=True)
+@bot.tree.command(
+    name="graph",
+    description="Show tracked CCU history and an illustrative forecast"
+)
+@app_commands.describe(universe_id="Roblox Universe ID")
+async def graph(
+    interaction: discord.Interaction,
+    universe_id: int
+):
+    await interaction.response.defer()
 
-async def setup(bot: commands.Bot):
-    bot.add_view(PersistentClaimView())
-    await bot.add_cog(ClaimsCog(bot))
+    history = await db.get_ccu_history(universe_id)
+    game = await db.get_game(universe_id)
+
+    if not game:
+        return await interaction.followup.send(
+            "That Universe ID is not being tracked."
+        )
+
+    file = build_forecast_chart(
+        history,
+        universe_id,
+        int(game.get("last_ccu") or 0)
+    )
+
+    await interaction.followup.send(file=file)
+
+
+@bot.event
+async def on_ready():
+    print(f"RoSearch connected as {bot.user} ({bot.user.id})")
+    print(f"Assigned server ID: {GUILD_ID}")
+
+
+if __name__ == "__main__":
+    if not DISCORD_TOKEN:
+        raise RuntimeError(
+            "DISCORD_TOKEN is missing. Add it to your hosting environment variables."
+        )
+
+    if not GUILD_ID:
+        raise RuntimeError(
+            "GUILD_ID is missing. Add the RoSearch Discord server ID to your hosting environment variables."
+        )
+
+    bot.run(DISCORD_TOKEN)
